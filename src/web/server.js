@@ -48,6 +48,12 @@ app.get('*', (req, res) => {
     res.sendFile(path.join(__dirname, 'public', 'index.html'));
 });
 
+app.use((err, req, res, next) => {
+    logger.error(err?.message || String(err));
+    if (res.headersSent) return next(err);
+    res.status(500).json({ success: false, error: err?.message || 'Erreur interne du serveur' });
+});
+
 /**
  * Démarrage du serveur
  */

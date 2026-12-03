@@ -4,6 +4,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import { pipeline } from 'stream/promises';
 import { promisify } from 'util';
 
 const readdir = promisify(fs.readdir);
@@ -145,29 +146,43 @@ function readFile(projectPath, relativePath) {
     return fs.createReadStream(fullPath);
 }
 
+function resolveInsideProject(projectPath, relativePath) {
+    const root = path.resolve(projectPath);
+    const parts = String(relativePath || '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .filter(part => part && part !== '.' && part !== '..');
+
+    if (parts.length === 0) {
+        throw new Error('Nom de fichier invalide');
+    }
+
+    const fullPath = path.resolve(root, ...parts);
+    if (fullPath !== root && !fullPath.startsWith(root + path.sep)) {
+        throw new Error('Accès refusé : chemin invalide');
+    }
+    return fullPath;
+}
+
+/**
+ * Copie un fichier déjà reçu sur le disque dans le projet.
+ * La copie remonte l'erreur (droits, disque plein) au lieu de laisser un flux planter.
+ */
+async function saveUploadedFile(projectPath, relativePath, tempFilePath) {
+    const fullPath = resolveInsideProject(projectPath, relativePath);
+    await fs.promises.mkdir(path.dirname(fullPath), { recursive: true });
+    await fs.promises.copyFile(tempFilePath, fullPath);
+    return { success: true };
+}
+
 /**
  * Écrit un fichier
  */
 async function writeFile(projectPath, relativePath, fileStream) {
-    const fullPath = path.join(projectPath, relativePath);
-    
-    if (!fullPath.startsWith(projectPath)) {
-        throw new Error('Accès refusé : chemin invalide');
-    }
-
-    // Créer le dossier parent si nécessaire
-    const directory = path.dirname(fullPath);
-    if (!fs.existsSync(directory)) {
-        await mkdir(directory, { recursive: true });
-    }
-
-    return new Promise((resolve, reject) => {
-        const writeStream = fs.createWriteStream(fullPath);
-        fileStream.pipe(writeStream);
-        
-        writeStream.on('finish', () => resolve({ success: true }));
-        writeStream.on('error', reject);
-    });
+    const fullPath = resolveInsideProject(projectPath, relativePath);
+    await fs.promises.mkdir(path.dirname(fullPath), { recursive: true });
+    await pipeline(fileStream, fs.createWriteStream(fullPath));
+    return { success: true };
 }
 
 /**
@@ -233,5 +248,6 @@ export default {
     renameItem,
     readFile,
     writeFile,
+    saveUploadedFile,
     getFileInfo
 };

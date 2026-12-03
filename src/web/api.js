@@ -19,6 +19,7 @@ import ssl from '../modules/ssl.js';
 import layout from '../modules/layout.js';
 import multer from 'multer';
 import path from 'path';
+import os from 'os';
 import https from 'https';
 import http from 'http';
 import fs from 'fs';
@@ -29,7 +30,34 @@ import pg from 'pg';
 const { Pool } = pg;
 
 const router = Router();
-const upload = multer({ dest: '/tmp/uploads/' });
+const uploadDir = path.join(os.tmpdir(), 'twoine-uploads');
+const MAX_UPLOAD_BYTES = 5 * 1024 * 1024 * 1024;
+
+const upload = multer({
+    storage: multer.diskStorage({
+        destination(req, file, cb) {
+            fs.mkdir(uploadDir, { recursive: true }, (err) => cb(err, uploadDir));
+        },
+        filename(req, file, cb) {
+            const ext = path.extname(file.originalname || '').replace(/[^.a-zA-Z0-9]/g, '').slice(0, 16);
+            cb(null, `${Date.now()}-${Math.random().toString(36).slice(2, 10)}${ext}`);
+        }
+    }),
+    limits: { fileSize: MAX_UPLOAD_BYTES }
+});
+
+function receiveUpload(req, res, next) {
+    upload.array('files', 100)(req, res, (err) => {
+        if (!err) return next();
+        const message = err.code === 'LIMIT_FILE_SIZE'
+            ? 'Le fichier dépasse la taille maximale de 5 Go'
+            : (err.message || 'Réception du fichier impossible');
+        logger.error(`Upload: ${message}`);
+        if (!res.headersSent) {
+            res.status(400).json({ success: false, error: message });
+        }
+    });
+}
 
 function getRequestUser(req) {
     const userId = req.headers['x-twoine-user-id'] || req.headers['x-user-id'];
@@ -907,58 +935,58 @@ router.get('/projects/:name/files/download', async (req, res) => {
 /**
  * POST /api/projects/:name/files/upload - Upload un ou plusieurs fichiers
  */
-router.post('/projects/:name/files/upload', upload.array('files', 100), async (req, res) => {
+router.post('/projects/:name/files/upload', receiveUpload, async (req, res) => {
+    const received = Array.isArray(req.files) ? req.files : [];
     try {
         const project = projects.getProject(req.params.name);
         if (!project) {
             return res.status(404).json({ success: false, error: 'Projet non trouvé' });
         }
 
-        if (!req.files || req.files.length === 0) {
+        if (received.length === 0) {
             return res.status(400).json({ success: false, error: 'Aucun fichier fourni' });
         }
 
         const relativePath = req.body.path || '';
         const projectPath = `/var/www/${req.params.name}/sites`;
-        const fs = await import('fs');
-        
+        await fs.promises.mkdir(projectPath, { recursive: true });
+
         const uploadedFiles = [];
         const errors = [];
 
-        for (let i = 0; i < req.files.length; i++) {
-            const file = req.files[i];
+        for (let i = 0; i < received.length; i++) {
+            const file = received[i];
             try {
-                // Récupérer le chemin relatif du fichier (pour les dossiers)
                 const fileRelativePath = req.body[`relativePath_${i}`] || file.originalname;
-                const targetPath = path.join(relativePath, fileRelativePath);
-                
-                const fileStream = fs.createReadStream(file.path);
-                await fileManager.writeFile(projectPath, targetPath, fileStream);
-                
-                // Supprimer le fichier temporaire
-                fs.unlinkSync(file.path);
-                
+                const targetPath = [relativePath, fileRelativePath].filter(Boolean).join('/');
+                await fileManager.saveUploadedFile(projectPath, targetPath, file.path);
                 uploadedFiles.push(targetPath);
             } catch (error) {
                 errors.push({ file: file.originalname, error: error.message });
-                // Supprimer le fichier temporaire en cas d'erreur
-                try { fs.unlinkSync(file.path); } catch {}
+            } finally {
+                fs.promises.unlink(file.path).catch(() => {});
             }
         }
-        
+
         if (errors.length > 0 && uploadedFiles.length === 0) {
-            return res.status(400).json({ success: false, error: 'Échec de tous les uploads', details: errors });
+            return res.status(400).json({
+                success: false,
+                error: errors[0].error || 'Échec de l\'upload',
+                details: errors
+            });
         }
-        
-        res.json({ 
-            success: true, 
+
+        res.json({
+            success: true,
             message: `${uploadedFiles.length} fichier(s) uploadé(s)`,
             uploaded: uploadedFiles,
             errors: errors.length > 0 ? errors : undefined
         });
     } catch (error) {
         logger.error(`API: ${error.message}`);
-        res.status(400).json({ success: false, error: error.message });
+        if (!res.headersSent) {
+            res.status(400).json({ success: false, error: error.message });
+        }
     }
 });
 

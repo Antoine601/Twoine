@@ -3798,7 +3798,7 @@
                         }
                         all.push(...entries);
                         readBatch();
-                    });
+                    }, () => resolve(all));
                 }
                 readBatch();
             });
@@ -3819,23 +3819,86 @@
             return [];
         }
 
+        function formatTransferSize(bytes) {
+            const size = Number(bytes) || 0;
+            if (size < 1024) return `${size} o`;
+            if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} Ko`;
+            if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} Mo`;
+            return `${(size / (1024 * 1024 * 1024)).toFixed(2)} Go`;
+        }
+
+        function formatTransferDuration(seconds) {
+            if (!Number.isFinite(seconds) || seconds < 1) return '';
+            if (seconds < 60) return `${Math.ceil(seconds)} s`;
+            const minutes = Math.floor(seconds / 60);
+            const remain = Math.ceil(seconds % 60);
+            if (minutes < 60) return `${minutes} min ${remain} s`;
+            const hours = Math.floor(minutes / 60);
+            return `${hours} h ${minutes % 60} min`;
+        }
+
         async function collectDataTransfer(dataTransfer) {
             const items = Array.from(dataTransfer?.items || []);
-            const collected = [];
+            const entries = [];
+            const looseFiles = [];
             for (const item of items) {
-                const entry = item.webkitGetAsEntry ? item.webkitGetAsEntry() : null;
-                if (entry) collected.push(...await collectFileEntry(entry, ''));
-                else if (item.getAsFile) {
+                if (item.kind && item.kind !== 'file') continue;
+                const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
+                if (entry) {
+                    entries.push(entry);
+                } else if (typeof item.getAsFile === 'function') {
                     const file = item.getAsFile();
-                    if (file) collected.push({ file, relativePath: file.name });
+                    if (file) looseFiles.push(file);
                 }
             }
-            if (collected.length === 0 && dataTransfer?.files) {
-                for (const file of Array.from(dataTransfer.files)) {
+            const collected = [];
+            for (const entry of entries) {
+                collected.push(...await collectFileEntry(entry, ''));
+            }
+            if (entries.length === 0) {
+                const files = looseFiles.length ? looseFiles : Array.from(dataTransfer?.files || []);
+                for (const file of files) {
                     collected.push({ file, relativePath: file.webkitRelativePath || file.name });
                 }
             }
             return collected;
+        }
+
+        function uploadOneFile({ projectName, directory, file, relativePath, onProgress, register }) {
+            return new Promise((resolve, reject) => {
+                const xhr = new XMLHttpRequest();
+                if (register) register(xhr);
+                const formData = new FormData();
+                formData.append('path', directory || '');
+                formData.append('files', file, file.name);
+                formData.append('relativePath_0', relativePath || file.name);
+                xhr.open('POST', `/api/projects/${projectName}/files/upload`);
+                const headers = getAuthHeaders();
+                Object.entries(headers).forEach(([key, value]) => xhr.setRequestHeader(key, value));
+                xhr.upload.onprogress = (event) => {
+                    if (event.lengthComputable) onProgress(event.loaded, event.total || file.size || 0);
+                    else onProgress(event.loaded, file.size || 0);
+                };
+                xhr.onload = () => {
+                    let payload = null;
+                    try { payload = JSON.parse(xhr.responseText); } catch {}
+                    if (xhr.status >= 200 && xhr.status < 300 && payload?.success !== false && !payload?.errors?.length) {
+                        onProgress(file.size || 0, file.size || 0);
+                        resolve(payload);
+                    } else {
+                        const detail = payload?.details?.[0]?.error || payload?.errors?.[0]?.error || payload?.error;
+                        let message = detail;
+                        if (!message && xhr.status === 413) {
+                            message = 'Fichier trop volumineux pour nginx. Augmentez client_max_body_size sur le vhost de Twoine.';
+                        }
+                        if (!message) message = `Erreur HTTP ${xhr.status}`;
+                        reject(new Error(message));
+                    }
+                };
+                xhr.onerror = () => reject(new Error('Connexion interrompue'));
+                xhr.onabort = () => reject(new Error('Annulé'));
+                xhr.send(formData);
+            });
         }
 
         // ============================================
@@ -3853,20 +3916,182 @@
             const [deleteMultiConfirm, setDeleteMultiConfirm] = useState(false);
             const [clipboard, setClipboard] = useState(null);
             const [isDragOver, setIsDragOver] = useState(false);
-            const [uploadProgress, setUploadProgress] = useState(null);
+            const [preparingDrop, setPreparingDrop] = useState(false);
+            const [uploads, setUploads] = useState([]);
             const dropZoneRef = useRef(null);
+            const uploadsRef = useRef([]);
+            const activeUploadsRef = useRef(0);
+            const uploadUiAtRef = useRef(0);
+            const uploadUiTimerRef = useRef(null);
+            const uploadNotifiedRef = useRef(false);
+            const currentPathRef = useRef('');
+            const UPLOAD_CONCURRENCY = 3;
 
-            const loadFiles = useCallback(async (path = '') => {
-                setLoading(true);
+            const loadFiles = useCallback(async (path = '', options = {}) => {
+                if (!options.silent) setLoading(true);
                 const result = await api.get(`/api/projects/${projectName}/files?path=${encodeURIComponent(path)}`);
                 if (result.success) {
                     setFiles(result.data || []);
                     setCurrentPath(result.currentPath || '');
                 }
-                setLoading(false);
+                if (!options.silent) setLoading(false);
             }, [projectName]);
 
             useEffect(() => { loadFiles(currentPath); }, [loadFiles, currentPath]);
+            useEffect(() => {
+                function keepFilesInPage(event) {
+                    if (Array.from(event.dataTransfer?.types || []).includes('Files')) event.preventDefault();
+                }
+                window.addEventListener('dragover', keepFilesInPage);
+                window.addEventListener('drop', keepFilesInPage);
+                return () => {
+                    window.removeEventListener('dragover', keepFilesInPage);
+                    window.removeEventListener('drop', keepFilesInPage);
+                };
+            }, []);
+            currentPathRef.current = currentPath;
+
+            function publishUploads(force = false) {
+                const now = Date.now();
+                if (!force && now - uploadUiAtRef.current < 120) {
+                    if (!uploadUiTimerRef.current) {
+                        uploadUiTimerRef.current = setTimeout(() => {
+                            uploadUiTimerRef.current = null;
+                            publishUploads(true);
+                        }, 140);
+                    }
+                    return;
+                }
+                if (uploadUiTimerRef.current) {
+                    clearTimeout(uploadUiTimerRef.current);
+                    uploadUiTimerRef.current = null;
+                }
+                uploadUiAtRef.current = now;
+                setUploads(uploadsRef.current.map(job => ({
+                    id: job.id,
+                    name: job.relativePath,
+                    size: job.size,
+                    loaded: job.loaded,
+                    percent: job.percent,
+                    status: job.status,
+                    error: job.error,
+                    speed: job.speed || 0
+                })));
+            }
+
+            function notifyUploadsFinished() {
+                const jobs = uploadsRef.current;
+                if (!jobs.length || jobs.some(job => job.status === 'pending' || job.status === 'uploading')) return;
+                if (uploadNotifiedRef.current) return;
+                uploadNotifiedRef.current = true;
+                const done = jobs.filter(job => job.status === 'done').length;
+                const failed = jobs.filter(job => job.status === 'error').length;
+                if (failed === 0) showToast(`${done} fichier(s) uploadé(s)`, 'success');
+                else showToast(`${done} réussi(s), ${failed} en erreur`, done ? 'warning' : 'error');
+                loadFiles(currentPathRef.current, { silent: true });
+            }
+
+            function pumpUploads() {
+                while (activeUploadsRef.current < UPLOAD_CONCURRENCY) {
+                    const job = uploadsRef.current.find(item => item.status === 'pending');
+                    if (!job) {
+                        notifyUploadsFinished();
+                        return;
+                    }
+                    job.status = 'uploading';
+                    job.startedAt = Date.now();
+                    activeUploadsRef.current += 1;
+                    publishUploads(true);
+                    uploadOneFile({
+                        projectName,
+                        directory: job.directory,
+                        file: job.file,
+                        relativePath: job.relativePath,
+                        register: (xhr) => { job.xhr = xhr; },
+                        onProgress: (loaded, total) => {
+                            const now = Date.now();
+                            const elapsed = Math.max((now - (job.speedAt || job.startedAt)) / 1000, 0.001);
+                            const delta = Math.max(0, loaded - (job.speedLoaded || 0));
+                            if (!job.speedAt || now - job.speedAt > 400) {
+                                job.speed = delta / elapsed;
+                                job.speedAt = now;
+                                job.speedLoaded = loaded;
+                            }
+                            job.loaded = job.size > 0 ? Math.min(loaded, job.size) : loaded;
+                            job.percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+                            publishUploads(false);
+                        }
+                    }).then(() => {
+                        job.status = 'done';
+                        job.percent = 100;
+                        job.loaded = job.size;
+                        job.error = '';
+                    }).catch((error) => {
+                        job.status = 'error';
+                        job.error = error.message || 'Erreur';
+                    }).finally(() => {
+                        job.xhr = null;
+                        activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
+                        publishUploads(true);
+                        pumpUploads();
+                    });
+                }
+            }
+
+            function enqueueUploads(entries, directory = currentPathRef.current) {
+                const jobs = entries.filter(entry => entry?.file).map((entry, index) => ({
+                    id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`,
+                    file: entry.file,
+                    relativePath: entry.relativePath || entry.file.name,
+                    directory: directory || '',
+                    size: entry.file.size || 0,
+                    loaded: 0,
+                    percent: 0,
+                    status: 'pending',
+                    error: '',
+                    speed: 0
+                }));
+                if (jobs.length === 0) {
+                    showToast('Aucun fichier à envoyer', 'warning');
+                    return;
+                }
+                uploadNotifiedRef.current = false;
+                uploadsRef.current = [...uploadsRef.current, ...jobs];
+                publishUploads(true);
+                pumpUploads();
+            }
+
+            function cancelUpload(id) {
+                const job = uploadsRef.current.find(item => item.id === id);
+                if (!job || job.status === 'done') return;
+                if (job.status === 'pending') {
+                    job.status = 'error';
+                    job.error = 'Annulé';
+                    publishUploads(true);
+                    notifyUploadsFinished();
+                    return;
+                }
+                if (job.xhr) job.xhr.abort();
+            }
+
+            function cancelAllUploads() {
+                uploadsRef.current.forEach(job => {
+                    if (job.status === 'pending') {
+                        job.status = 'error';
+                        job.error = 'Annulé';
+                    } else if (job.status === 'uploading' && job.xhr) {
+                        job.xhr.abort();
+                    }
+                });
+                publishUploads(true);
+                notifyUploadsFinished();
+            }
+
+            function clearFinishedUploads() {
+                uploadsRef.current = uploadsRef.current.filter(job => job.status === 'pending' || job.status === 'uploading');
+                uploadNotifiedRef.current = false;
+                publishUploads(true);
+            }
 
             function navigateToPath(path) {
                 setCurrentPath(path);
@@ -3931,38 +4156,17 @@
                 window.open(`/api/projects/${projectName}/files/download?path=${encodeURIComponent(file.path)}`, '_blank');
             }
 
-            async function uploadEntriesWithProgress(allEntries) {
-                if (allEntries.length === 0) return;
-                const total = allEntries.length;
-                setUploadProgress({ current: 0, total, percent: 0, filename: `Préparation de ${total} fichier(s)...` });
-                
-                const formData = new FormData();
-                formData.append('path', currentPath);
-                
-                allEntries.forEach(({ file, relativePath }, index) => {
-                    formData.append('files', file);
-                    formData.append(`relativePath_${index}`, relativePath);
-                });
-                
-                setUploadProgress({ current: 0, total, percent: 50, filename: `Upload de ${total} fichier(s) en cours...` });
-                
-                try {
-                    await fetch(`/api/projects/${projectName}/files/upload`, { method: 'POST', body: formData });
-                    setUploadProgress(null);
-                    showToast(`${total} fichier(s) uploadé(s)`, 'success');
-                } catch (error) {
-                    setUploadProgress(null);
-                    showToast(`Erreur lors de l'upload`, 'error');
-                }
-                
-                loadFiles(currentPath);
-            }
-
             async function onDrop(e) {
                 e.preventDefault();
                 e.stopPropagation();
                 setIsDragOver(false);
-                await uploadEntriesWithProgress(await collectDataTransfer(e.dataTransfer));
+                setPreparingDrop(true);
+                try {
+                    const entries = await collectDataTransfer(e.dataTransfer);
+                    enqueueUploads(entries, currentPathRef.current);
+                } finally {
+                    setPreparingDrop(false);
+                }
             }
 
             function onDragOver(e) { e.preventDefault(); e.stopPropagation(); setIsDragOver(true); }
@@ -3971,9 +4175,58 @@
             const pathParts = currentPath ? currentPath.split('/').filter(p => p) : [];
             const allSelected = files.length > 0 && selectedItems.length === files.length;
             const someSelected = selectedItems.length > 0;
+            const uploadStats = uploads.reduce((stats, item) => {
+                stats.bytes += item.size;
+                stats.loaded += item.status === 'done' ? item.size : item.loaded;
+                if (item.status === 'uploading') stats.speed += item.speed;
+                if (item.status === 'done') stats.done += 1;
+                if (item.status === 'error') stats.failed += 1;
+                if (item.status === 'uploading' || item.status === 'pending') stats.running += 1;
+                return stats;
+            }, { bytes: 0, loaded: 0, speed: 0, done: 0, failed: 0, running: 0 });
+            const uploadPercent = uploadStats.bytes > 0
+                ? Math.min(100, Math.round((uploadStats.loaded / uploadStats.bytes) * 100))
+                : (uploads.length > 0 && uploadStats.running === 0 ? 100 : 0);
+            const uploadEta = uploadStats.speed > 0 ? formatTransferDuration((uploadStats.bytes - uploadStats.loaded) / uploadStats.speed) : '';
+            const activeUploads = uploads.filter(item => item.status === 'uploading');
+            const otherUploads = uploads.filter(item => item.status !== 'uploading');
+
+            function renderUploadRow(item) {
+                const barClass = item.status === 'error' ? 'bg-red-500' : item.status === 'done' ? 'bg-emerald-500' : 'bg-primary-600';
+                const label = item.status === 'done' ? 'Terminé' : item.status === 'error' ? 'Erreur' : item.status === 'pending' ? 'En attente' : `${item.percent}%`;
+                return (
+                    <div key={item.id} className="px-4 py-2.5">
+                        <div className="flex items-center gap-3">
+                            <Icon name={item.status === 'error' ? 'alert-circle' : item.status === 'done' ? 'check-circle' : 'file'} size={14} className={item.status === 'error' ? 'text-red-500 shrink-0' : item.status === 'done' ? 'text-emerald-500 shrink-0' : 'text-gray-400 shrink-0'} />
+                            <p className="text-xs text-gray-800 truncate flex-1" title={item.name}>{item.name}</p>
+                            <span className="text-xs text-gray-500 shrink-0">{label}</span>
+                            {(item.status === 'pending' || item.status === 'uploading') && (
+                                <button type="button" onClick={() => cancelUpload(item.id)} className="text-gray-400 hover:text-red-600 shrink-0" title="Annuler ce fichier">
+                                    <Icon name="x" size={13} />
+                                </button>
+                            )}
+                        </div>
+                        <div className="mt-1.5 h-1.5 bg-gray-200 rounded-full overflow-hidden">
+                            <div className={`h-1.5 rounded-full transition-all duration-150 ${barClass}`} style={{ width: `${item.status === 'done' ? 100 : item.percent}%` }}></div>
+                        </div>
+                        <p className="text-[11px] text-gray-400 mt-1 truncate">
+                            {formatTransferSize(item.status === 'done' ? item.size : item.loaded)} / {formatTransferSize(item.size)}
+                            {item.status === 'uploading' && item.speed > 0 ? ` · ${formatTransferSize(item.speed)}/s` : ''}
+                            {item.error ? ` · ${item.error}` : ''}
+                        </p>
+                    </div>
+                );
+            }
 
             return (
-                <div className="fade-in">
+                <div ref={dropZoneRef} className="fade-in relative" onDragOver={onDragOver} onDragLeave={onDragLeave} onDrop={onDrop}>
+                    {isDragOver && (
+                        <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-primary-50/90 border-2 border-dashed border-primary-400 rounded-xl pointer-events-none">
+                            <Icon name="upload-cloud" size={52} className="text-primary-500 mb-3" />
+                            <p className="text-primary-700 font-semibold text-lg">Déposer les fichiers et dossiers</p>
+                            <p className="text-primary-500 text-sm mt-1">Plusieurs fichiers et dossiers entiers sont acceptés</p>
+                        </div>
+                    )}
                     <button onClick={() => onNavigate('project-detail', projectName)} className="flex items-center gap-1 text-gray-600 hover:text-gray-900 text-sm mb-6 transition-colors">
                         <Icon name="arrow-left" size={16} /> Retour au projet
                     </button>
@@ -4023,37 +4276,54 @@
                         </div>
                     </div>
 
-                    {/* Barre de progression upload */}
-                    {uploadProgress && (
-                        <div className="bg-white border border-primary-200 rounded-lg px-4 py-3 mb-4">
-                            <div className="flex items-center justify-between mb-1.5">
-                                <span className="text-xs font-medium text-gray-700 flex items-center gap-1.5"><Icon name="upload-cloud" size={13} /> Upload en cours...</span>
-                                <span className="text-xs text-gray-500">{uploadProgress.current}/{uploadProgress.total} — {uploadProgress.percent}%</span>
+                    {(preparingDrop || uploads.length > 0) && (
+                        <div className="bg-white border border-primary-200 rounded-xl mb-4 overflow-hidden shadow-sm">
+                            <div className="px-4 py-3 border-b border-gray-100">
+                                <div className="flex items-start justify-between gap-3">
+                                    <div className="min-w-0">
+                                        <p className="text-sm font-medium text-gray-800 flex items-center gap-1.5">
+                                            <Icon name="upload-cloud" size={15} className="text-primary-600" />
+                                            {preparingDrop ? 'Lecture des fichiers déposés...' : `Upload · ${uploadStats.done}/${uploads.length} fichier(s)`}
+                                        </p>
+                                        {uploads.length > 0 && (
+                                            <p className="text-xs text-gray-500 mt-0.5">
+                                                {formatTransferSize(uploadStats.loaded)} / {formatTransferSize(uploadStats.bytes)}
+                                                {uploadStats.speed > 0 ? ` · ${formatTransferSize(uploadStats.speed)}/s` : ''}
+                                                {uploadEta ? ` · reste ${uploadEta}` : ''}
+                                                {uploadStats.failed > 0 ? ` · ${uploadStats.failed} erreur(s)` : ''}
+                                            </p>
+                                        )}
+                                    </div>
+                                    <div className="flex items-center gap-2 shrink-0">
+                                        {uploadStats.running > 0 && (
+                                            <button type="button" onClick={cancelAllUploads} className="px-2.5 py-1 rounded-lg text-xs font-medium text-red-700 bg-red-50 hover:bg-red-100">Tout arrêter</button>
+                                        )}
+                                        {uploads.some(item => item.status === 'done' || item.status === 'error') && (
+                                            <button type="button" onClick={clearFinishedUploads} className="px-2.5 py-1 rounded-lg text-xs font-medium text-gray-600 bg-gray-100 hover:bg-gray-200">Effacer les terminés</button>
+                                        )}
+                                    </div>
+                                </div>
+                                <div className="mt-2 h-2 bg-gray-200 rounded-full overflow-hidden">
+                                    <div className={`h-2 rounded-full transition-all duration-150 ${uploadStats.failed > 0 && uploadStats.running === 0 ? 'bg-amber-500' : uploadStats.running === 0 && uploads.length > 0 ? 'bg-emerald-500' : 'bg-primary-600'}`} style={{ width: `${uploadPercent}%` }}></div>
+                                </div>
                             </div>
-                            <div className="w-full bg-gray-200 rounded-full h-1.5 mb-1">
-                                <div className="bg-primary-600 h-1.5 rounded-full transition-all duration-200" style={{ width: `${uploadProgress.percent}%` }}></div>
-                            </div>
-                            <p className="text-xs text-gray-400 truncate">{uploadProgress.filename}</p>
+                            {activeUploads.length > 0 && (
+                                <div className="divide-y divide-gray-100 bg-primary-50/40">
+                                    {activeUploads.map(renderUploadRow)}
+                                </div>
+                            )}
+                            {otherUploads.length > 0 && (
+                                <div className="max-h-72 overflow-y-auto divide-y divide-gray-100">
+                                    {otherUploads.map(renderUploadRow)}
+                                </div>
+                            )}
                         </div>
                     )}
 
                     {loading ? (
                         <div className="flex items-center justify-center h-64"><Icon name="loader-2" size={32} className="animate-spin text-gray-400" /></div>
                     ) : (
-                        <div
-                            ref={dropZoneRef}
-                            onDragOver={onDragOver}
-                            onDragLeave={onDragLeave}
-                            onDrop={onDrop}
-                            className={`relative bg-white rounded-xl overflow-hidden shadow-sm transition-all border-2 ${isDragOver ? 'border-primary-400 bg-primary-50/60' : 'border-gray-200'}`}
-                        >
-                            {isDragOver && (
-                                <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-primary-50/80 pointer-events-none">
-                                    <Icon name="upload-cloud" size={52} className="text-primary-500 mb-3" />
-                                    <p className="text-primary-700 font-semibold text-lg">Déposer ici pour uploader</p>
-                                    <p className="text-primary-500 text-sm mt-1">Fichiers et dossiers acceptés</p>
-                                </div>
-                            )}
+                        <div className={`relative bg-white rounded-xl overflow-hidden shadow-sm transition-all border-2 ${isDragOver ? 'border-primary-400 bg-primary-50/60' : 'border-gray-200'}`}>
                             <table className="w-full">
                                 <thead>
                                     <tr className="border-b border-gray-200 bg-gray-50">
@@ -4140,7 +4410,7 @@
                         </div>
                     )}
 
-                    {showUpload && <UploadFileModal projectName={projectName} currentPath={currentPath} onClose={() => setShowUpload(false)} onSuccess={() => { setShowUpload(false); loadFiles(currentPath); }} showToast={showToast} uploadEntriesWithProgress={uploadEntriesWithProgress} />}
+                    {showUpload && <UploadFileModal currentPath={currentPath} onClose={() => setShowUpload(false)} onQueue={(entries) => enqueueUploads(entries, currentPath)} />}
                     {showNewFolder && <NewFolderModal projectName={projectName} currentPath={currentPath} onClose={() => setShowNewFolder(false)} onSuccess={() => { setShowNewFolder(false); loadFiles(currentPath); }} showToast={showToast} />}
                     {showRename && <RenameModal projectName={projectName} file={showRename} onClose={() => setShowRename(null)} onSuccess={() => { setShowRename(null); loadFiles(currentPath); }} showToast={showToast} />}
                     {deleteTarget && (
@@ -4166,9 +4436,9 @@
         }
 
         // Upload File Modal
-        function UploadFileModal({ projectName, currentPath, onClose, onSuccess, showToast, uploadEntriesWithProgress }) {
+        function UploadFileModal({ currentPath, onClose, onQueue }) {
             const [selectedEntries, setSelectedEntries] = useState([]);
-            const [progress, setProgress] = useState(null);
+            const [readingDrop, setReadingDrop] = useState(false);
             const [modalDragOver, setModalDragOver] = useState(false);
             const fileInputRef = useRef(null);
             const folderInputRef = useRef(null);
@@ -4186,38 +4456,27 @@
                 event.preventDefault();
                 event.stopPropagation();
                 setModalDragOver(false);
-                const incoming = await collectDataTransfer(event.dataTransfer);
-                if (incoming.length === 0) return;
-                setSelectedEntries(prev => [...prev, ...incoming]);
+                setReadingDrop(true);
+                try {
+                    const incoming = await collectDataTransfer(event.dataTransfer);
+                    if (incoming.length === 0) return;
+                    setSelectedEntries(prev => [...prev, ...incoming]);
+                } finally {
+                    setReadingDrop(false);
+                }
             }
 
-            async function handleUpload(e) {
+            function handleUpload(e) {
                 e.preventDefault();
-                if (selectedEntries.length === 0) return;
-
-                let done = 0;
-                const total = selectedEntries.length;
-                setProgress({ current: 0, total, percent: 0, filename: '' });
-
-                for (const { file, relativePath } of selectedEntries) {
-                    setProgress({ current: done, total, percent: Math.round((done / total) * 100), filename: relativePath });
-                    const formData = new FormData();
-                    formData.append('path', currentPath);
-                    formData.append('files', file);
-                    formData.append('relativePath_0', relativePath);
-                    try { await fetch(`/api/projects/${projectName}/files/upload`, { method: 'POST', cache: 'no-store', body: formData, headers: getAuthHeaders() }); } catch {}
-                    done++;
-                }
-
-                setProgress(null);
-                showToast(`${done} fichier(s) uploadé(s)`, 'success');
-                onSuccess();
+                if (selectedEntries.length === 0 || readingDrop) return;
+                onQueue(selectedEntries);
+                onClose();
             }
 
             const totalSize = selectedEntries.reduce((sum, entry) => sum + entry.file.size, 0);
 
             return (
-                <Modal title="Upload fichiers / dossiers" onClose={!progress ? onClose : undefined}>
+                <Modal title={`Upload vers ${currentPath || 'sites'}`} onClose={onClose}>
                     <div className="space-y-4">
                         <div className="flex gap-2">
                             <button type="button" onClick={() => fileInputRef.current?.click()}
@@ -4237,8 +4496,8 @@
                             className={`border-2 border-dashed rounded-xl p-8 text-center transition-colors ${modalDragOver ? 'border-primary-500 bg-primary-50' : 'border-gray-300'}`}
                         >
                             <Icon name="upload-cloud" size={36} className="mx-auto mb-2 text-gray-400" />
-                            <p className="text-sm text-gray-700 font-medium">Déposez plusieurs fichiers et dossiers ici</p>
-                            <p className="text-xs text-gray-500 mt-1">Sélectionnez-les ensemble dans l'explorateur, puis lâchez-les ici. Le bouton dossiers ajoute un dossier à la sélection : recliquez pour en ajouter d'autres.</p>
+                            <p className="text-sm text-gray-700 font-medium">{readingDrop ? 'Lecture des dossiers...' : 'Déposez plusieurs fichiers et dossiers ici'}</p>
+                            <p className="text-xs text-gray-500 mt-1">Vous pouvez lâcher plusieurs fichiers et des dossiers entiers en une fois. La progression de chaque fichier s'affiche ensuite dans l'explorateur.</p>
                             <input ref={fileInputRef} type="file" multiple onChange={event => { appendFiles(event.target.files); event.target.value = ''; }} className="hidden" />
                             <input ref={folderInputRef} type="file" multiple webkitdirectory="" directory="" onChange={event => { appendFiles(event.target.files); event.target.value = ''; }} className="hidden" />
                         </div>
@@ -4247,38 +4506,24 @@
                             <div className="bg-gray-50 rounded-lg border border-gray-200 p-3">
                                 <div className="flex items-center justify-between mb-2">
                                     <p className="text-xs font-medium text-gray-700">
-                                        {selectedEntries.length} fichier(s) — {(totalSize / 1024 / 1024).toFixed(2)} MB
+                                        {selectedEntries.length} fichier(s) — {formatTransferSize(totalSize)}
                                     </p>
                                     <button type="button" onClick={() => setSelectedEntries([])} className="text-xs text-gray-500 hover:text-red-600">Vider</button>
                                 </div>
-                                <div className="max-h-28 overflow-y-auto space-y-0.5">
-                                    {selectedEntries.slice(0, 12).map((entry, i) => (
-                                        <p key={i} className="text-xs text-gray-500 truncate">{entry.relativePath}</p>
+                                <div className="max-h-40 overflow-y-auto space-y-0.5">
+                                    {selectedEntries.map((entry, i) => (
+                                        <p key={`${entry.relativePath}-${i}`} className="text-xs text-gray-500 truncate">{entry.relativePath} · {formatTransferSize(entry.file.size)}</p>
                                     ))}
-                                    {selectedEntries.length > 12 && <p className="text-xs text-gray-400 italic">... et {selectedEntries.length - 12} autre(s)</p>}
                                 </div>
-                            </div>
-                        )}
-
-                        {progress && (
-                            <div className="bg-primary-50 border border-primary-200 rounded-lg p-3">
-                                <div className="flex justify-between mb-1.5">
-                                    <span className="text-xs font-medium text-primary-700">Upload en cours...</span>
-                                    <span className="text-xs text-primary-600">{progress.current}/{progress.total} — {progress.percent}%</span>
-                                </div>
-                                <div className="w-full bg-primary-200 rounded-full h-1.5 mb-1">
-                                    <div className="bg-primary-600 h-1.5 rounded-full transition-all duration-200" style={{ width: `${progress.percent}%` }}></div>
-                                </div>
-                                <p className="text-xs text-primary-500 truncate">{progress.filename}</p>
                             </div>
                         )}
 
                         <div className="flex justify-end gap-3 pt-1">
-                            <button type="button" onClick={onClose} disabled={!!progress} className="px-4 py-2 rounded-lg bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 text-sm transition-colors disabled:opacity-40">
+                            <button type="button" onClick={onClose} className="px-4 py-2 rounded-lg bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 text-sm transition-colors">
                                 Annuler
                             </button>
-                            <button onClick={handleUpload} disabled={!!progress || selectedEntries.length === 0} className="px-4 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-sm font-medium transition-colors disabled:opacity-50">
-                                {progress ? 'Upload...' : `Uploader (${selectedEntries.length})`}
+                            <button onClick={handleUpload} disabled={readingDrop || selectedEntries.length === 0} className="px-4 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-sm font-medium transition-colors disabled:opacity-50">
+                                {readingDrop ? 'Lecture...' : `Uploader (${selectedEntries.length})`}
                             </button>
                         </div>
                     </div>
