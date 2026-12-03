@@ -96,8 +96,12 @@ function nginxOptionsFromBody(body = {}, existing = {}) {
         limitReqBurst: value('limitReqBurst', existing.limitReqBurst),
         clientBodyTimeout: value('clientBodyTimeout', existing.clientBodyTimeout),
         sendTimeout: value('sendTimeout', existing.sendTimeout),
-        linkedProject: body.linkedProject || existing.linkedProject || '',
-        linkedService: body.linkedService || existing.linkedService || ''
+        linkedProject: Object.prototype.hasOwnProperty.call(body, 'linkedProject')
+            ? String(body.linkedProject || '').trim()
+            : (existing.linkedProject || ''),
+        linkedService: Object.prototype.hasOwnProperty.call(body, 'linkedService')
+            ? String(body.linkedService || '').trim()
+            : (existing.linkedService || '')
     };
 }
 
@@ -229,7 +233,7 @@ router.get('/projects/:name/services', async (req, res) => {
  */
 router.post('/projects/:name/services', (req, res) => {
     try {
-        const { name, directory, command, description, setupCommands, runtime } = req.body;
+        const { name, directory, command, description, setupCommands, buildCommand, runtime, port } = req.body;
         if (!name) {
             return res.status(400).json({ success: false, error: 'Nom du service requis' });
         }
@@ -240,7 +244,9 @@ router.post('/projects/:name/services', (req, res) => {
             command,
             description: description || '',
             setupCommands: setupCommands || [],
-            runtime: runtime || 'nodejs'
+            buildCommand: buildCommand || '',
+            runtime: runtime || 'nodejs',
+            port
         });
 
         scriptsModule.generateScripts(req.params.name);
@@ -256,13 +262,15 @@ router.post('/projects/:name/services', (req, res) => {
  */
 router.put('/projects/:name/services/:serviceName', (req, res) => {
     try {
-        const { directory, command, description, setupCommands, runtime } = req.body;
+        const { directory, command, description, setupCommands, buildCommand, runtime, port } = req.body;
         const updated = services.updateService(req.params.name, req.params.serviceName, {
             directory,
             command,
             description,
             setupCommands,
-            runtime
+            buildCommand,
+            runtime,
+            port
         });
 
         scriptsModule.generateScripts(req.params.name);
@@ -290,6 +298,19 @@ router.delete('/projects/:name/services/:serviceName', async (req, res) => {
 // ============================================
 // ACTIONS SUR LES SERVICES
 // ============================================
+
+/**
+ * POST /api/projects/:name/services/detect - Détecte setup, build et démarrage
+ */
+router.post('/projects/:name/services/detect', (req, res) => {
+    try {
+        const detected = services.detectServiceCommands(req.params.name, req.body || {});
+        res.json({ success: true, data: detected });
+    } catch (error) {
+        logger.error(`API: ${error.message}`);
+        res.status(400).json({ success: false, error: error.message });
+    }
+});
 
 /**
  * POST /api/projects/:name/services/:serviceName/start
@@ -472,8 +493,27 @@ router.post('/regenerate-all-scripts', (req, res) => {
 router.get('/pm2/status', async (req, res) => {
     try {
         const { stdout } = await shell.execCommand('pm2 jlist');
-        const processes = JSON.parse(stdout);
-        res.json({ success: true, data: processes });
+        const processes = JSON.parse(stdout || '[]');
+        let byPid = {};
+        let children = {};
+        try {
+            [byPid, children] = await Promise.all([
+                shell.getListeningPortsByPid(),
+                shell.getProcessChildren()
+            ]);
+        } catch {
+            byPid = {};
+            children = {};
+        }
+        const data = (Array.isArray(processes) ? processes : []).map(proc => {
+            let listenPorts = shell.portsForPid(proc.pid, byPid, children);
+            if (!listenPorts.length && proc.pm2_env?.status === 'online') {
+                const args = Array.isArray(proc.pm2_env?.args) ? proc.pm2_env.args.join(' ') : '';
+                listenPorts = shell.portsFromCommand(`${proc.pm2_env?.pm_exec_path || ''} ${args}`);
+            }
+            return { ...proc, listenPorts };
+        });
+        res.json({ success: true, data });
     } catch (error) {
         res.json({ success: true, data: [] });
     }
@@ -2611,10 +2651,10 @@ router.post('/nginx/configs', async (req, res) => {
         if (!domain || (hostingType !== 'static' && (port === undefined || port === null || port === ''))) {
             return res.status(400).json({ success: false, error: 'Domaine et port requis' });
         }
-        if (!linkedProject) {
-            return res.status(400).json({ success: false, error: 'Projet lié requis' });
-        }
         if (requestUser && requestUser.role !== 'admin') {
+            if (!linkedProject) {
+                return res.status(400).json({ success: false, error: 'Projet lié requis' });
+            }
             ensureProjectAccess(requestUser, linkedProject);
         }
 
@@ -2833,11 +2873,13 @@ router.put('/nginx/configs/:id', async (req, res) => {
         if (!domain || (hostingType !== 'static' && (port === undefined || port === null || port === ''))) {
             return res.status(400).json({ success: false, error: 'Domaine et port requis' });
         }
-        const targetLinkedProject = linkedProject || existing.linkedProject || '';
-        if (!targetLinkedProject) {
-            return res.status(400).json({ success: false, error: 'Projet lié requis' });
-        }
+        const targetLinkedProject = Object.prototype.hasOwnProperty.call(req.body, 'linkedProject')
+            ? String(linkedProject || '').trim()
+            : (existing.linkedProject || '');
         if (requestUser && requestUser.role !== 'admin') {
+            if (!targetLinkedProject) {
+                return res.status(400).json({ success: false, error: 'Projet lié requis' });
+            }
             ensureProjectAccess(requestUser, targetLinkedProject);
         }
 
@@ -3072,10 +3114,10 @@ router.post('/ssl/certificates', (req, res) => {
         if (!domain) {
             return res.status(400).json({ success: false, error: 'Domaine requis' });
         }
-        if (!linkedProject) {
-            return res.status(400).json({ success: false, error: 'Projet lié requis' });
-        }
         if (requestUser && requestUser.role !== 'admin') {
+            if (!linkedProject) {
+                return res.status(400).json({ success: false, error: 'Projet lié requis' });
+            }
             ensureProjectAccess(requestUser, linkedProject);
         }
 

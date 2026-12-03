@@ -212,9 +212,6 @@ class SSLManager {
 
         assertDomainName(domain);
         assertEmail(email);
-        if (!linkedProject) {
-            throw new Error('Le projet lié est requis');
-        }
         if (!this.checkCertbot()) {
             throw new Error("Certbot n'est pas installé. Installez certbot et python3-certbot-nginx.");
         }

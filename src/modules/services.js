@@ -9,6 +9,255 @@ import projects from './projects.js';
 import shell from '../utils/shell.js';
 import logger from '../utils/logger.js';
 
+const SERVICE_RUNTIMES = ['nodejs', 'python', 'php', 'html'];
+
+function commandList(value) {
+    if (Array.isArray(value)) {
+        return value.flatMap(item => commandList(item));
+    }
+    return String(value || '')
+        .split(';')
+        .map(item => item.trim())
+        .filter(Boolean);
+}
+
+function normalizePort(value, fallback = null) {
+    if (value === undefined || value === null || value === '') return fallback;
+    const port = Number(value);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+        throw new Error('Port invalide');
+    }
+    return port;
+}
+
+function assertRuntime(runtime) {
+    if (!SERVICE_RUNTIMES.includes(runtime)) {
+        throw new Error(`Runtime invalide. Choisissez parmi: ${SERVICE_RUNTIMES.join(', ')}`);
+    }
+}
+
+function resolveServiceDirectory(projectName, directory) {
+    const projectRoot = path.resolve(BASE_PATH, projectName);
+    const sitesRoot = path.join(projectRoot, PROJECT_STRUCTURE.sites);
+    const raw = String(directory || '').trim();
+    if (!raw) return { directory: '', exists: false };
+
+    const target = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(sitesRoot, raw);
+    const relative = path.relative(projectRoot, target);
+    if (relative.startsWith('..') || path.isAbsolute(relative)) {
+        throw new Error('Le dossier doit rester dans le projet');
+    }
+    return { directory: target, exists: fs.existsSync(target) };
+}
+
+function readTextFile(filePath, maxBytes = 200000) {
+    try {
+        const stat = fs.statSync(filePath);
+        if (!stat.isFile() || stat.size > maxBytes) return '';
+        return fs.readFileSync(filePath, 'utf8');
+    } catch {
+        return '';
+    }
+}
+
+function readJsonFile(filePath) {
+    const text = readTextFile(filePath, 1000000);
+    if (!text) return null;
+    try {
+        return JSON.parse(text);
+    } catch {
+        return null;
+    }
+}
+
+function fileExists(directory, name) {
+    if (!directory) return false;
+    return fs.existsSync(path.join(directory, name));
+}
+
+function packageManager(directory) {
+    if (fileExists(directory, 'pnpm-lock.yaml')) return 'pnpm';
+    if (fileExists(directory, 'yarn.lock')) return 'yarn';
+    if (fileExists(directory, 'bun.lock') || fileExists(directory, 'bun.lockb')) return 'bun';
+    return 'npm';
+}
+
+function installCommand(manager) {
+    if (manager === 'yarn') return 'yarn install';
+    if (manager === 'pnpm') return 'pnpm install';
+    if (manager === 'bun') return 'bun install';
+    return 'npm install';
+}
+
+function runScript(manager, script) {
+    if (manager === 'yarn') return `yarn ${script}`;
+    if (manager === 'pnpm') return script === 'start' ? 'pnpm start' : `pnpm run ${script}`;
+    if (manager === 'bun') return `bun run ${script}`;
+    return script === 'start' ? 'npm start' : `npm run ${script}`;
+}
+
+function portFromText(text) {
+    const found = shell.portsFromCommand(text);
+    return found.length ? found[0] : null;
+}
+
+function readEnvPort(directory) {
+    for (const name of ['.env', '.env.local', '.env.production']) {
+        const text = readTextFile(path.join(directory, name), 50000);
+        const match = text.match(/^\s*PORT\s*=\s*(\d{2,5})\s*$/m);
+        if (match) {
+            const port = Number(match[1]);
+            if (port >= 1 && port <= 65535) return port;
+        }
+    }
+    return null;
+}
+
+function hasDependency(pkg, name) {
+    return !!(pkg?.dependencies?.[name] || pkg?.devDependencies?.[name]);
+}
+
+function firstFile(directory, names) {
+    return names.find(name => fileExists(directory, name)) || '';
+}
+
+function detectionResult(runtime, fields, directoryExists, note) {
+    return {
+        runtime,
+        directoryExists,
+        setupCommand: fields.setupCommand || '',
+        buildCommand: fields.buildCommand || '',
+        startCommand: fields.startCommand || '',
+        port: fields.port,
+        note
+    };
+}
+
+function detectNode(directory, variant, portHint, directoryExists) {
+    const pkg = directoryExists ? readJsonFile(path.join(directory, 'package.json')) : null;
+    const manager = packageManager(directory);
+    const hasPackage = directoryExists && fileExists(directory, 'package.json');
+    const scripts = pkg?.scripts || {};
+    let kind = variant === 'auto' ? 'npm' : variant;
+    if (variant === 'auto' && directoryExists) {
+        if (hasDependency(pkg, 'next') || fileExists(directory, 'next.config.js') || fileExists(directory, 'next.config.mjs')) {
+            kind = 'next';
+        } else if (hasDependency(pkg, 'vite') || fileExists(directory, 'vite.config.js') || fileExists(directory, 'vite.config.ts') || fileExists(directory, 'vite.config.mjs')) {
+            kind = 'vite';
+        } else if (fileExists(directory, 'server.js') || fileExists(directory, 'app.js') || fileExists(directory, 'index.js')) {
+            kind = 'express';
+        }
+    }
+
+    const envPort = directoryExists ? readEnvPort(directory) : null;
+    const scriptPort = portFromText(`${scripts.start || ''} ${scripts.dev || ''} ${scripts.preview || ''}`);
+    let port = envPort || scriptPort || portHint || (kind === 'vite' ? 5173 : 3000);
+    const setupCommand = hasPackage ? installCommand(manager) : '';
+    let buildCommand = scripts.build ? runScript(manager, 'build') : '';
+    let startCommand = 'npm start';
+
+    if (kind === 'next') {
+        startCommand = scripts.start ? runScript(manager, 'start') : 'npx next start';
+        if (!buildCommand && hasPackage) buildCommand = 'npx next build';
+        port = envPort || scriptPort || portHint || 3000;
+    } else if (kind === 'vite') {
+        if (scripts.dev) startCommand = runScript(manager, 'dev');
+        else if (scripts.preview) startCommand = runScript(manager, 'preview');
+        else startCommand = `npx vite --host 0.0.0.0 --port ${port}`;
+        port = envPort || scriptPort || portHint || 5173;
+    } else if (kind === 'express') {
+        if (scripts.start) startCommand = runScript(manager, 'start');
+        else if (directoryExists && fileExists(directory, 'server.js')) startCommand = 'node server.js';
+        else if (directoryExists && fileExists(directory, 'app.js')) startCommand = 'node app.js';
+        else if (directoryExists && fileExists(directory, 'index.js')) startCommand = 'node index.js';
+    } else if (scripts.start) {
+        startCommand = runScript(manager, 'start');
+    } else if (scripts.dev) {
+        startCommand = runScript(manager, 'dev');
+    } else if (directoryExists && fileExists(directory, 'server.js')) {
+        startCommand = 'node server.js';
+    } else if (directoryExists && fileExists(directory, 'index.js')) {
+        startCommand = 'node index.js';
+    }
+
+    const labels = { next: 'Next.js', vite: 'Vite', express: 'Express', npm: 'application npm' };
+    const note = directoryExists
+        ? (hasPackage
+            ? `${labels[kind] || 'Node.js'} détecté${scripts.build ? ', avec un script de build' : ''}.`
+            : 'Aucun package.json trouvé. Commande Node.js proposée par défaut.')
+        : 'Dossier introuvable. Commandes Node.js proposées par défaut.';
+    return detectionResult('nodejs', { setupCommand, buildCommand, startCommand, port }, directoryExists, note);
+}
+
+function detectPython(directory, variant, portHint, directoryExists) {
+    const port = portHint || 8000;
+    let setupCommand = '';
+    if (directoryExists && fileExists(directory, 'requirements.txt')) {
+        setupCommand = 'python3 -m pip install -r requirements.txt';
+    } else if (directoryExists && fileExists(directory, 'pyproject.toml')) {
+        setupCommand = 'python3 -m pip install .';
+    }
+
+    const entry = directoryExists ? firstFile(directory, ['app.py', 'main.py', 'server.py', 'wsgi.py']) : '';
+    const source = entry ? readTextFile(path.join(directory, entry), 30000) : '';
+    let kind = variant === 'auto' ? 'script' : variant;
+    if (variant === 'auto' && directoryExists) {
+        if (fileExists(directory, 'manage.py')) kind = 'django';
+        else if (/FastAPI\s*\(/.test(source)) kind = 'fastapi';
+        else if (/Flask\s*\(/.test(source)) kind = 'flask';
+    }
+
+    const moduleName = (entry || 'app.py').replace(/\.py$/, '');
+    let startCommand = entry ? `python3 ${entry}` : 'python3 app.py';
+    if (kind === 'django') startCommand = `python3 manage.py runserver 0.0.0.0:${port}`;
+    else if (kind === 'fastapi') startCommand = `python3 -m uvicorn ${moduleName}:app --host 0.0.0.0 --port ${port}`;
+    else if (kind === 'flask') startCommand = `python3 -m flask --app ${moduleName} run --host 0.0.0.0 --port ${port}`;
+
+    const labels = { django: 'Django', fastapi: 'FastAPI', flask: 'Flask', script: 'script Python' };
+    const note = directoryExists
+        ? `${labels[kind] || 'Python'} détecté${setupCommand ? ', avec des dépendances à installer' : ''}.`
+        : 'Dossier introuvable. Commandes Python proposées par défaut.';
+    return detectionResult('python', { setupCommand, buildCommand: '', startCommand, port }, directoryExists, note);
+}
+
+function detectPhp(directory, variant, portHint, directoryExists) {
+    const port = portHint || 8000;
+    const composer = directoryExists && fileExists(directory, 'composer.json');
+    const artisan = directoryExists && fileExists(directory, 'artisan');
+    const publicIndex = directoryExists && fileExists(directory, path.join('public', 'index.php'));
+    let kind = variant === 'auto' ? 'builtin' : variant;
+    if (variant === 'auto' && directoryExists) {
+        if (artisan) kind = 'laravel';
+        else if (fileExists(directory, path.join('bin', 'console'))) kind = 'symfony';
+    }
+
+    let startCommand = publicIndex ? `php -S 0.0.0.0:${port} -t public` : `php -S 0.0.0.0:${port}`;
+    if (kind === 'laravel') startCommand = `php artisan serve --host=0.0.0.0 --port=${port}`;
+    const labels = { laravel: 'Laravel', symfony: 'Symfony', builtin: 'PHP' };
+    const note = directoryExists
+        ? `${labels[kind] || 'PHP'} détecté${composer ? ', avec Composer' : ''}.`
+        : 'Dossier introuvable. Serveur PHP proposé par défaut.';
+    return detectionResult('php', {
+        setupCommand: composer ? 'composer install --no-interaction' : '',
+        buildCommand: '',
+        startCommand,
+        port
+    }, directoryExists, note);
+}
+
+function detectHtml(directory, portHint, directoryExists) {
+    const port = portHint || 8080;
+    const hasIndex = directoryExists && fileExists(directory, 'index.html');
+    return detectionResult('html', {
+        setupCommand: '',
+        buildCommand: '',
+        startCommand: `python3 -m http.server ${port}`,
+        port
+    }, directoryExists, hasIndex
+        ? 'index.html trouvé. Serveur statique proposé.'
+        : 'Site statique. Le serveur Python sert le dossier du service.');
+}
+
 /**
  * Ajoute un service à un projet
  * @param {string} projectName - Nom du projet
@@ -16,19 +265,16 @@ import logger from '../utils/logger.js';
  * @returns {object} - Service créé
  */
 export function addService(projectName, serviceConfig) {
-    const { name, directory, command, description, setupCommands, runtime } = serviceConfig;
+    const { name, directory, command, description, setupCommands, buildCommand, runtime, port } = serviceConfig;
 
     // Valider le nom du service
     if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(name)) {
         throw new Error('Le nom du service doit commencer par une lettre et ne contenir que des lettres, chiffres, tirets et underscores');
     }
 
-    // Valider le runtime
-    const validRuntimes = ['nodejs', 'python', 'php', 'html'];
     const selectedRuntime = runtime || 'nodejs';
-    if (!validRuntimes.includes(selectedRuntime)) {
-        throw new Error(`Runtime invalide. Choisissez parmi: ${validRuntimes.join(', ')}`);
-    }
+    assertRuntime(selectedRuntime);
+    const selectedPort = normalizePort(port);
 
     // Charger la configuration du projet
     const projectConfig = projects.loadProjectConfig(projectName);
@@ -65,12 +311,14 @@ export function addService(projectName, serviceConfig) {
         name,
         directory: servicePath,
         runtime: selectedRuntime,
-        setupCommands: setupCommands || [],
+        setupCommands: commandList(setupCommands),
+        buildCommands: commandList(buildCommand),
         command: command || defaultCommand,
         description: description || '',
         pm2Name: `${projectName}-${name}`,
         createdAt: new Date().toISOString()
     };
+    if (selectedPort) service.port = selectedPort;
 
     // Ajouter le service à la configuration
     projectConfig.services.push(service);
@@ -146,7 +394,17 @@ export function updateService(projectName, serviceName, updates) {
     }
 
     if (updates.setupCommands !== undefined) {
-        service.setupCommands = updates.setupCommands;
+        service.setupCommands = commandList(updates.setupCommands);
+    }
+
+    if (updates.buildCommand !== undefined) {
+        service.buildCommands = commandList(updates.buildCommand);
+    }
+
+    if (updates.port !== undefined) {
+        const selectedPort = normalizePort(updates.port);
+        if (selectedPort) service.port = selectedPort;
+        else delete service.port;
     }
     
     if (updates.description !== undefined) {
@@ -154,10 +412,7 @@ export function updateService(projectName, serviceName, updates) {
     }
 
     if (updates.runtime !== undefined) {
-        const validRuntimes = ['nodejs', 'python', 'php', 'html'];
-        if (!validRuntimes.includes(updates.runtime)) {
-            throw new Error(`Runtime invalide. Choisissez parmi: ${validRuntimes.join(', ')}`);
-        }
+        assertRuntime(updates.runtime);
         service.runtime = updates.runtime;
     }
 
@@ -191,12 +446,68 @@ export function listServices(projectName) {
 }
 
 /**
+ * Propose setup, build et démarrage à partir des fichiers du dossier.
+ */
+export function detectServiceCommands(projectName, options = {}) {
+    const runtime = options.runtime || 'nodejs';
+    assertRuntime(runtime);
+    const variant = String(options.variant || 'auto');
+    const fallbackPort = runtime === 'nodejs' ? 3000 : runtime === 'html' ? 8080 : 8000;
+    const portHint = normalizePort(options.port, fallbackPort);
+    const located = resolveServiceDirectory(projectName, options.directory);
+
+    if (!located.directory) {
+        const detected = runtime === 'python'
+            ? detectPython('', variant, portHint, false)
+            : runtime === 'php'
+                ? detectPhp('', variant, portHint, false)
+                : runtime === 'html'
+                    ? detectHtml('', portHint, false)
+                    : detectNode('', variant, portHint, false);
+        detected.note = 'Indiquez le dossier du service pour détecter les commandes dans ses fichiers.';
+        return detected;
+    }
+
+    if (runtime === 'python') return detectPython(located.directory, variant, portHint, located.exists);
+    if (runtime === 'php') return detectPhp(located.directory, variant, portHint, located.exists);
+    if (runtime === 'html') return detectHtml(located.directory, portHint, located.exists);
+    return detectNode(located.directory, variant, portHint, located.exists);
+}
+
+async function listeningPortContext() {
+    try {
+        const [byPid, children] = await Promise.all([
+            shell.getListeningPortsByPid(),
+            shell.getProcessChildren()
+        ]);
+        return { byPid, children };
+    } catch {
+        return { byPid: {}, children: {} };
+    }
+}
+
+function portsForService(service, status, context) {
+    const live = shell.portsForPid(status.pid, context.byPid, context.children);
+    if (live.length) return live;
+    if (status.status !== 'online') return [];
+    const fromCommand = shell.portsFromCommand(service.command);
+    if (fromCommand.length) return fromCommand;
+    const configured = Number(service.port);
+    if (Number.isInteger(configured) && configured >= 1 && configured <= 65535) return [configured];
+    return [];
+}
+
+/**
  * Exécute les commandes de setup d'un service
  * @param {object} service - Service
  * @returns {Promise<void>}
  */
 async function runSetupCommands(service) {
-    const setupCommands = service.setupCommands || [];
+    const buildCommands = commandList(service.buildCommands);
+    const setupCommands = [
+        ...commandList(service.setupCommands),
+        ...(buildCommands.length ? buildCommands : commandList(service.buildCommand))
+    ];
     
     if (setupCommands.length === 0) {
         return;
@@ -366,12 +677,14 @@ export async function getServiceStatus(projectName, serviceName) {
 export async function getAllServicesStatus(projectName) {
     const services = listServices(projectName);
     const result = [];
+    const context = await listeningPortContext();
 
     for (const service of services) {
         const status = await getServiceStatus(projectName, service.name);
         result.push({
             ...service,
-            ...status
+            ...status,
+            ports: portsForService(service, status, context)
         });
     }
 
@@ -504,6 +817,7 @@ export default {
     updateService,
     getService,
     listServices,
+    detectServiceCommands,
     startService,
     stopService,
     restartService,

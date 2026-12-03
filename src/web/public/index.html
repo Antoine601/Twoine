@@ -1930,6 +1930,9 @@
                                                         </div>
                                                         <div className="flex flex-wrap items-center gap-2 mt-1">
                                                             <code className="text-xs text-gray-500 bg-gray-100 px-2 py-0.5 rounded font-mono">{svc.command}</code>
+                                                            {Array.isArray(svc.ports) && svc.ports.length > 0 && (
+                                                                <span className="text-xs font-medium text-sky-700 bg-sky-50 border border-sky-200 px-2 py-0.5 rounded-full">Port {svc.ports.join(', ')}</span>
+                                                            )}
                                                             {svc.directory && <span className="text-xs text-gray-400 flex items-center gap-1"><Icon name="folder" size={11} />{svc.directory}</span>}
                                                             {svc.description && <span className="text-xs text-gray-400 italic">{svc.description}</span>}
                                                         </div>
@@ -2133,18 +2136,60 @@
             );
         }
 
+        const SERVICE_STACKS = [
+            { id: 'nodejs', label: 'Node.js', hint: 'npm, Next.js, Vite, Express', icon: 'code-2' },
+            { id: 'php', label: 'PHP', hint: 'Laravel, Symfony, serveur intégré', icon: 'file-code' },
+            { id: 'html', label: 'HTML', hint: 'Site statique', icon: 'file-text' },
+            { id: 'python', label: 'Python', hint: 'Flask, Django, FastAPI', icon: 'terminal' }
+        ];
+
+        const SERVICE_VARIANTS = {
+            nodejs: [
+                { id: 'auto', label: 'Détection automatique' },
+                { id: 'npm', label: 'Application npm' },
+                { id: 'next', label: 'Next.js' },
+                { id: 'vite', label: 'Vite' },
+                { id: 'express', label: 'Express' }
+            ],
+            php: [
+                { id: 'auto', label: 'Détection automatique' },
+                { id: 'builtin', label: 'Serveur PHP intégré' },
+                { id: 'laravel', label: 'Laravel' },
+                { id: 'symfony', label: 'Symfony' }
+            ],
+            html: [
+                { id: 'static', label: 'Site statique' }
+            ],
+            python: [
+                { id: 'auto', label: 'Détection automatique' },
+                { id: 'script', label: 'Script Python' },
+                { id: 'flask', label: 'Flask' },
+                { id: 'django', label: 'Django' },
+                { id: 'fastapi', label: 'FastAPI' }
+            ]
+        };
+
+        const RUNTIME_LABELS = { nodejs: 'Node.js', php: 'PHP', html: 'HTML', python: 'Python' };
+
         // ============================================
         // Add Service Modal
         // ============================================
         function AddServiceModal({ projectName, onClose, onSuccess, showToast }) {
+            const [step, setStep] = useState('stack');
+            const [detecting, setDetecting] = useState(false);
+            const [detectNote, setDetectNote] = useState('');
+            const detectSeq = useRef(0);
+            const lastDetectKey = useRef('');
             const [form, setForm] = useState({
                 name: '',
                 directory: '',
                 command: '',
                 description: '',
-                setupCommands: '', 
-                runtime: 'nodejs', 
-                port: '8000',
+                setupCommands: '',
+                buildCommand: '',
+                variant: 'auto',
+                runtime: 'nodejs',
+                port: '3000',
                 createNginxConfig: false,
                 nginxDomain: '',
                 nginxUseSSL: false,
@@ -2236,30 +2281,76 @@
                 }
             }
 
-            // Mettre à jour la commande par défaut selon le runtime
-            const handleRuntimeChange = (runtime) => {
-                let defaultCommand = '';
-                let defaultPort = '8000';
-                if (runtime === 'nodejs') {
-                    defaultCommand = 'npm start';
-                } else if (runtime === 'python') {
-                    defaultCommand = 'python3 app.py';
-                } else if (runtime === 'php') {
-                    defaultCommand = 'php -S 0.0.0.0:8000';
-                } else if (runtime === 'html') {
-                    defaultCommand = `python3 -m http.server ${form.port || defaultPort}`;
+            async function detectCommands(snapshot, force = false) {
+                const directory = snapshot.directory || snapshot.name || '';
+                const key = [snapshot.runtime, snapshot.variant, directory].join('|');
+                if (!force && lastDetectKey.current === key) return;
+                const seq = ++detectSeq.current;
+                setDetecting(true);
+                try {
+                    const result = await api.post(`/api/projects/${projectName}/services/detect`, {
+                        runtime: snapshot.runtime,
+                        variant: snapshot.variant,
+                        directory,
+                        port: snapshot.port
+                    });
+                    if (seq !== detectSeq.current) return;
+                    if (result.success && result.data) {
+                        lastDetectKey.current = key;
+                        setForm(current => ({
+                            ...current,
+                            runtime: snapshot.runtime,
+                            variant: snapshot.variant,
+                            setupCommands: result.data.setupCommand || '',
+                            buildCommand: result.data.buildCommand || '',
+                            command: result.data.startCommand || '',
+                            port: result.data.port ? String(result.data.port) : snapshot.port
+                        }));
+                        setDetectNote(result.data.note || '');
+                    } else {
+                        showToast(result.error || 'Détection impossible', 'error');
+                    }
+                } catch (error) {
+                    if (seq === detectSeq.current) showToast(error.message, 'error');
+                } finally {
+                    if (seq === detectSeq.current) setDetecting(false);
                 }
-                setForm({...form, runtime, command: defaultCommand, port: defaultPort});
-            };
+            }
 
-            // Mettre à jour la commande quand le port change (pour HTML Vanilla)
-            const handlePortChange = (port) => {
-                if (form.runtime === 'html') {
-                    setForm({...form, port, command: `python3 -m http.server ${port}`});
-                } else {
-                    setForm({...form, port});
-                }
-            };
+            function chooseStack(runtime) {
+                const variant = runtime === 'html' ? 'static' : 'auto';
+                const port = runtime === 'nodejs' ? '3000' : runtime === 'html' ? '8080' : '8000';
+                const next = {
+                    ...form,
+                    runtime,
+                    variant,
+                    port,
+                    setupCommands: '',
+                    buildCommand: '',
+                    command: ''
+                };
+                setForm(next);
+                setDetectNote('');
+                setStep('details');
+                detectCommands(next, true);
+            }
+
+            function handleVariantChange(variant) {
+                const next = { ...form, variant };
+                setForm(next);
+                detectCommands(next, true);
+            }
+
+            function handlePortChange(port) {
+                setForm(current => {
+                    const previous = String(current.port || '');
+                    let command = current.command || '';
+                    if (/^\d+$/.test(previous) && /^\d+$/.test(String(port))) {
+                        command = command.replace(new RegExp(`(?<!\\d)${previous}(?!\\d)`, 'g'), String(port));
+                    }
+                    return { ...current, port, command };
+                });
+            }
 
             async function handleSubmit(e) {
                 e.preventDefault();
@@ -2273,7 +2364,8 @@
                     description: form.description,
                     runtime: form.runtime,
                     port: form.port,
-                    setupCommands: form.setupCommands ? form.setupCommands.split(';').map(c => c.trim()).filter(c => c) : []
+                    setupCommands: form.setupCommands ? form.setupCommands.split(';').map(c => c.trim()).filter(c => c) : [],
+                    buildCommand: form.buildCommand || ''
                 });
                 
                 if (result.success) {
@@ -2309,55 +2401,90 @@
                 setLoading(false);
             }
 
+            if (step === 'stack') {
+                return (
+                    <Modal title="Type de service" onClose={onClose}>
+                        <p className="text-sm text-gray-600 mb-4">Choisissez la technologie. Les commandes de setup, de build et de démarrage seront proposées à l'étape suivante.</p>
+                        <div className="grid grid-cols-2 gap-3">
+                            {SERVICE_STACKS.map(stack => (
+                                <button
+                                    key={stack.id}
+                                    type="button"
+                                    onClick={() => chooseStack(stack.id)}
+                                    className="text-left p-4 rounded-xl border border-gray-200 hover:border-primary-400 hover:bg-primary-50 transition-colors"
+                                >
+                                    <Icon name={stack.icon} size={18} className="text-primary-600 mb-2" />
+                                    <p className="font-semibold text-gray-900">{stack.label}</p>
+                                    <p className="text-xs text-gray-500 mt-1">{stack.hint}</p>
+                                </button>
+                            ))}
+                        </div>
+                    </Modal>
+                );
+            }
+
+            const variants = SERVICE_VARIANTS[form.runtime] || SERVICE_VARIANTS.nodejs;
+
             return (
                 <Modal title="Ajouter un service" onClose={onClose}>
                     <form onSubmit={handleSubmit} className="space-y-4">
+                        <div className="flex items-center justify-between gap-3">
+                            <span className="text-xs font-medium text-primary-700 bg-primary-50 border border-primary-100 px-2.5 py-1 rounded-full">{RUNTIME_LABELS[form.runtime] || form.runtime}</span>
+                            <button type="button" onClick={() => setStep('stack')} className="text-xs text-gray-500 hover:text-gray-800">Changer le type</button>
+                        </div>
                         <div>
                             <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
                                 <Icon name="package" size={14} /> Nom du service
                             </label>
-                            <input type="text" value={form.name} onChange={e => setForm({...form, name: e.target.value})} placeholder="api, site, admin..." required
+                            <input type="text" value={form.name} onChange={e => setForm({...form, name: e.target.value})} onBlur={e => { if (!form.directory) detectCommands({ ...form, name: e.target.value }); }} placeholder="api, site, admin..." required
                                 className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
                         </div>
                         <div>
                             <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
-                                <Icon name="code" size={14} /> Langage / Runtime
+                                <Icon name="layers" size={14} /> Type d'application
                             </label>
-                            <select value={form.runtime} onChange={e => handleRuntimeChange(e.target.value)} required
+                            <select value={form.variant} onChange={e => handleVariantChange(e.target.value)}
                                 className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm">
-                                <option value="nodejs">Node.js</option>
-                                <option value="python">Python</option>
-                                <option value="php">PHP</option>
-                                <option value="html">HTML Vanilla</option>
+                                {variants.map(option => (
+                                    <option key={option.id} value={option.id}>{option.label}</option>
+                                ))}
                             </select>
                         </div>
                         <div>
                             <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
                                 <Icon name="folder-open" size={14} /> Dossier (relatif à sites/ ou absolu)
                             </label>
-                            <input type="text" value={form.directory} onChange={e => setForm({...form, directory: e.target.value})} placeholder={form.name || 'nom-du-service'}
+                            <input type="text" value={form.directory} onChange={e => setForm({...form, directory: e.target.value})} onBlur={e => detectCommands({ ...form, directory: e.target.value })} placeholder={form.name || 'nom-du-service'}
                                 className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
                         </div>
-                        {form.runtime === 'html' ? (
-                            <div>
-                                <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
-                                    <Icon name="network" size={14} /> Port
-                                </label>
-                                <input type="number" value={form.port} onChange={e => handlePortChange(e.target.value)} placeholder="8000" required
-                                    className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
-                            </div>
-                        ) : (
-                            <div>
-                                <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
-                                    <Icon name="settings" size={14} /> Commandes de setup (séparées par ;)
-                                </label>
-                                <input type="text" value={form.setupCommands} onChange={e => setForm({...form, setupCommands: e.target.value})} placeholder="npm install; npm run build"
-                                    className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
-                            </div>
-                        )}
                         <div>
                             <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
-                                <Icon name="play-circle" size={14} /> Commande de démarrage (PM2)
+                                <Icon name="network" size={14} /> Port
+                            </label>
+                            <input type="number" value={form.port} onChange={e => handlePortChange(e.target.value)} placeholder="3000" required
+                                className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
+                        </div>
+                        <div className="flex items-center justify-between">
+                            <p className="text-xs text-gray-500">{detecting ? 'Détection des commandes...' : (detectNote || 'Les commandes sont proposées à partir des fichiers du dossier.')}</p>
+                            <button type="button" onClick={() => detectCommands(form, true)} disabled={detecting} className="text-xs font-medium text-primary-700 hover:text-primary-800 disabled:opacity-50">Redétecter</button>
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
+                                <Icon name="settings" size={14} /> Commande de setup
+                            </label>
+                            <input type="text" value={form.setupCommands} onChange={e => setForm({...form, setupCommands: e.target.value})} placeholder="npm install"
+                                className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
+                                <Icon name="hammer" size={14} /> Commande de build
+                            </label>
+                            <input type="text" value={form.buildCommand} onChange={e => setForm({...form, buildCommand: e.target.value})} placeholder="npm run build"
+                                className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
+                                <Icon name="play-circle" size={14} /> Commande de démarrage
                             </label>
                             <input type="text" value={form.command} onChange={e => setForm({...form, command: e.target.value})} required
                                 className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 placeholder-gray-400 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
@@ -2577,6 +2704,7 @@
                 command: service.command || 'npm start',
                 description: service.description || '',
                 setupCommands: (service.setupCommands || []).join('; '),
+                buildCommand: Array.isArray(service.buildCommands) ? service.buildCommands.join('; ') : (service.buildCommand || ''),
                 runtime: service.runtime || 'nodejs',
                 port: service.port || '8000',
                 createNginxConfig: false,
@@ -2597,6 +2725,7 @@
             const [sslCertificates, setSslCertificates] = useState([]);
             const [sslTemplates, setSslTemplates] = useState([]);
             const [generatingCert, setGeneratingCert] = useState(false);
+            const [detectingCommands, setDetectingCommands] = useState(false);
 
             useEffect(() => {
                 if (form.createNginxConfig && form.nginxUseSSL) {
@@ -2728,7 +2857,8 @@
                     description: form.description,
                     runtime: form.runtime,
                     port: form.port,
-                    setupCommands: form.setupCommands ? form.setupCommands.split(';').map(c => c.trim()).filter(c => c) : []
+                    setupCommands: form.setupCommands ? form.setupCommands.split(';').map(c => c.trim()).filter(c => c) : [],
+                    buildCommand: form.buildCommand || ''
                 });
                 
                 if (result.success) {
@@ -2786,11 +2916,49 @@
                             <input type="text" value={form.directory} onChange={e => setForm({...form, directory: e.target.value})}
                                 className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
                         </div>
+                        <div className="flex justify-end">
+                            <button type="button" disabled={detectingCommands} onClick={async () => {
+                                setDetectingCommands(true);
+                                try {
+                                    const result = await api.post(`/api/projects/${projectName}/services/detect`, {
+                                        runtime: form.runtime,
+                                        variant: 'auto',
+                                        directory: form.directory,
+                                        port: form.port
+                                    });
+                                    if (result.success && result.data) {
+                                        setForm(current => ({
+                                            ...current,
+                                            setupCommands: result.data.setupCommand || '',
+                                            buildCommand: result.data.buildCommand || '',
+                                            command: result.data.startCommand || current.command,
+                                            port: result.data.port ? String(result.data.port) : current.port
+                                        }));
+                                        showToast(result.data.note || 'Commandes détectées', 'success');
+                                    } else {
+                                        showToast(result.error || 'Détection impossible', 'error');
+                                    }
+                                } catch (error) {
+                                    showToast(error.message, 'error');
+                                } finally {
+                                    setDetectingCommands(false);
+                                }
+                            }} className="text-xs font-medium text-primary-700 hover:text-primary-800 disabled:opacity-50">
+                                {detectingCommands ? 'Détection...' : 'Détecter les commandes'}
+                            </button>
+                        </div>
                         <div>
                             <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
-                                <Icon name="settings" size={14} /> Commandes de setup (séparées par ;)
+                                <Icon name="settings" size={14} /> Commande de setup
                             </label>
                             <input type="text" value={form.setupCommands} onChange={e => setForm({...form, setupCommands: e.target.value})}
+                                className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
+                        </div>
+                        <div>
+                            <label className="block text-sm font-medium text-gray-700 mb-1.5 flex items-center gap-2">
+                                <Icon name="hammer" size={14} /> Commande de build
+                            </label>
+                            <input type="text" value={form.buildCommand} onChange={e => setForm({...form, buildCommand: e.target.value})}
                                 className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-gray-900 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20 text-sm" />
                         </div>
                         <div>
@@ -6024,7 +6192,83 @@
             };
         }
 
-        function NginxConfigFields({ form, setForm, availableProjects, sslCertificates, capabilities, onSelectCertificate }) {
+        function splitNginxSize(value) {
+            const match = String(value || '').trim().match(/^(\d{1,5})([kmg])$/i);
+            if (!match) return { amount: '', unit: 'm' };
+            return { amount: match[1], unit: match[2].toLowerCase() };
+        }
+
+        function NginxBodySizeField({ value, onChange, inputClass }) {
+            const parsed = splitNginxSize(value);
+            const [amount, setAmount] = useState(parsed.amount);
+            const [unit, setUnit] = useState(parsed.unit);
+            const [error, setError] = useState('');
+            const limits = { k: 5242880, m: 5120, g: 5 };
+            const limitLabels = { k: '5 242 880 Ko', m: '5 120 Mo', g: '5 Go' };
+            const presets = [
+                ['', 'Défaut'],
+                ['10m', '10 Mo'],
+                ['25m', '25 Mo'],
+                ['50m', '50 Mo'],
+                ['100m', '100 Mo'],
+                ['200m', '200 Mo'],
+                ['500m', '500 Mo'],
+                ['1g', '1 Go'],
+                ['2g', '2 Go'],
+                ['5g', '5 Go']
+            ];
+
+            useEffect(() => {
+                const next = splitNginxSize(value);
+                setAmount(next.amount);
+                setUnit(next.unit);
+                setError('');
+            }, [value]);
+
+            function commit(nextAmount, nextUnit) {
+                setAmount(nextAmount);
+                setUnit(nextUnit);
+                if (nextAmount === '') {
+                    setError('');
+                    onChange('');
+                    return;
+                }
+                const numeric = Number(nextAmount);
+                if (!Number.isInteger(numeric) || numeric < 1) {
+                    setError('Indiquez un entier supérieur à 0, ou vide pour le défaut Nginx (1 Mo).');
+                    return;
+                }
+                if (numeric > limits[nextUnit]) {
+                    setError(`Maximum 5 Go (${limitLabels[nextUnit]}).`);
+                    return;
+                }
+                setError('');
+                onChange(`${numeric}${nextUnit}`);
+            }
+
+            return (
+                <div>
+                    <label className="block text-sm font-medium text-gray-700 mb-2">Taille max. des fichiers envoyés</label>
+                    <div className="flex gap-2">
+                        <input type="number" min="1" value={amount} onChange={(e) => commit(e.target.value, unit)} placeholder="Défaut" className={inputClass} />
+                        <select value={unit} onChange={(e) => commit(amount, e.target.value)} className="px-3 py-2 border border-gray-300 rounded-lg text-sm">
+                            <option value="k">Ko</option>
+                            <option value="m">Mo</option>
+                            <option value="g">Go</option>
+                        </select>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 mt-2">
+                        {presets.map(([preset, label]) => (
+                            <button key={label} type="button" onClick={() => onChange(preset)} className={`px-2 py-1 rounded-md text-xs border ${(value || '') === preset ? 'bg-primary-600 text-white border-primary-600' : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'}`}>{label}</button>
+                        ))}
+                    </div>
+                    <p className="text-xs text-gray-500 mt-1">Paramètre <code>client_max_body_size</code>{value ? ` ${value}` : ' (défaut Nginx : 1 Mo)'}. Plafond : 5 Go.</p>
+                    {error && <p className="text-xs text-red-600 mt-1">{error}</p>}
+                </div>
+            );
+        }
+
+        function NginxConfigFields({ form, setForm, availableProjects, sslCertificates, capabilities, onSelectCertificate, projectRequired = false }) {
             const [showAdvanced, setShowAdvanced] = useState(false);
             useEffect(() => {
                 if (!form.useSSL || form.sslCertId || !form.sslCertPath) return;
@@ -6085,9 +6329,9 @@
                             <input type="text" value={form.description} onChange={(e) => patch({ description: e.target.value })} placeholder="Site public" className={inputClass} />
                         </div>
                         <div>
-                            <label className="block text-sm font-medium text-gray-700 mb-2">Projet lié *</label>
-                            <select value={form.linkedProject} onChange={(e) => patch({ linkedProject: e.target.value })} className={inputClass} required>
-                                <option value="">-- Sélectionner un projet --</option>
+                            <label className="block text-sm font-medium text-gray-700 mb-2">Projet lié {projectRequired ? '*' : '(optionnel)'}</label>
+                            <select value={form.linkedProject} onChange={(e) => patch({ linkedProject: e.target.value })} className={inputClass} required={projectRequired}>
+                                <option value="">{projectRequired ? '-- Sélectionner un projet --' : 'Aucun projet'}</option>
                                 {availableProjects.map(project => (
                                     <option key={project.name} value={project.name}>{project.name}</option>
                                 ))}
@@ -6299,16 +6543,8 @@
                         {showAdvanced && (
                             <div className="space-y-4 mt-4">
                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                                    <div>
-                                        <label className="block text-sm font-medium text-gray-700 mb-2">Taille max. des fichiers</label>
-                                        <select value={form.clientMaxBodySize || ''} onChange={(e) => patch({ clientMaxBodySize: e.target.value })} className={inputClass}>
-                                            <option value="">Défaut Nginx (1 Mo)</option>
-                                            <option value="10m">10 Mo</option>
-                                            <option value="25m">25 Mo</option>
-                                            <option value="50m">50 Mo</option>
-                                            <option value="100m">100 Mo</option>
-                                            <option value="200m">200 Mo</option>
-                                        </select>
+                                    <div className="sm:col-span-2">
+                                        <NginxBodySizeField value={form.clientMaxBodySize || ''} onChange={(clientMaxBodySize) => patch({ clientMaxBodySize })} inputClass={inputClass} />
                                     </div>
                                     <div>
                                         <label className="block text-sm font-medium text-gray-700 mb-2">Cache navigateur</label>
@@ -6421,11 +6657,6 @@
                     setNginxStatus(null);
                 }
             }
-            useEffect(() => {
-                if (!form.linkedProject && availableProjects.length === 1) {
-                    setForm(prev => ({ ...prev, linkedProject: availableProjects[0].name }));
-                }
-            }, [availableProjects, form.linkedProject]);
 
             useEffect(() => {
                 if ((showCreateModal || showEditConfigModal) && (form.useSSL || editForm.useSSL)) {
@@ -6462,7 +6693,7 @@
 
             async function handleCreate(e) {
                 e.preventDefault();
-                if (!form.linkedProject) {
+                if (!isAdmin && !form.linkedProject) {
                     showToast('Veuillez sélectionner un projet lié', 'warning');
                     return;
                 }
@@ -6562,7 +6793,7 @@
 
             async function handleSaveEditConfig(e) {
                 e.preventDefault();
-                if (!editForm.linkedProject) {
+                if (!isAdmin && !editForm.linkedProject) {
                     showToast('Veuillez sélectionner un projet lié', 'warning');
                     return;
                 }
@@ -6947,6 +7178,7 @@
                                         availableProjects={availableProjects}
                                         sslCertificates={sslCertificates}
                                         capabilities={nginxStatus}
+                                        projectRequired={!isAdmin}
                                         onSelectCertificate={(certId) => handleSslCertificateSelect(certId, false)}
                                     />
 <div className="flex gap-3 pt-4">
@@ -6984,6 +7216,7 @@
                                         availableProjects={availableProjects}
                                         sslCertificates={sslCertificates}
                                         capabilities={nginxStatus}
+                                        projectRequired={!isAdmin}
                                         onSelectCertificate={(certId) => handleSslCertificateSelect(certId, true)}
                                     />
 <div className="flex gap-3 pt-4">
@@ -7427,15 +7660,10 @@
                     setRenewal(null);
                 }
             }
-            useEffect(() => {
-                if (!form.linkedProject && availableProjects.length === 1) {
-                    setForm(prev => ({ ...prev, linkedProject: availableProjects[0].name }));
-                }
-            }, [availableProjects, form.linkedProject]);
 
             async function handleCreate(e) {
                 e.preventDefault();
-                if (!form.linkedProject) {
+                if (!isAdmin && !form.linkedProject) {
                     showToast('Veuillez sélectionner un projet lié', 'warning');
                     return;
                 }
@@ -7861,15 +8089,15 @@
                                     </div>
                                     <div>
                                         <label className="block text-sm font-medium text-gray-700 mb-2">
-                                            Projet lié *
+                                            Projet lié {isAdmin ? '(optionnel)' : '*'}
                                         </label>
                                         <select
                                             value={form.linkedProject}
                                             onChange={(e) => setForm({...form, linkedProject: e.target.value})}
                                             className="w-full px-3 py-2 border border-gray-300 rounded-lg focus:ring-2 focus:ring-primary-500 focus:border-transparent"
-                                            required
+                                            required={!isAdmin}
                                         >
-                                            <option value="">-- Sélectionner un projet --</option>
+                                            <option value="">{isAdmin ? 'Aucun projet' : '-- Sélectionner un projet --'}</option>
                                             {availableProjects.map(project => (
                                                 <option key={project.name} value={project.name}>{project.name}</option>
                                             ))}
@@ -8574,7 +8802,8 @@
                                         </select>
                                     </div>
                                     <div>
-                                        <label className="block text-sm font-medium text-gray-700 mb-1.5">Projets autorisés</label>
+                                        <label className="block text-sm font-medium text-gray-700 mb-1.5">Projets autorisés (optionnel)</label>
+                                        <p className="text-xs text-gray-500 mb-1.5">Laissez vide pour ne lier la clé à aucun projet.</p>
                                         <div className="border border-gray-300 rounded-lg p-3 max-h-40 overflow-y-auto space-y-2">
                                             {userProjects.map(p => (
                                                 <label key={p.name} className="flex items-center gap-2 cursor-pointer">
@@ -8655,7 +8884,8 @@
                                         </select>
                                     </div>
                                     <div>
-                                        <label className="block text-sm font-medium text-gray-700 mb-1.5">Projets autorisés</label>
+                                        <label className="block text-sm font-medium text-gray-700 mb-1.5">Projets autorisés (optionnel)</label>
+                                        <p className="text-xs text-gray-500 mb-1.5">Laissez vide pour ne lier la clé à aucun projet.</p>
                                         <div className="border border-gray-300 rounded-lg p-3 max-h-40 overflow-y-auto space-y-2">
                                             {userProjects.map(p => (
                                                 <label key={p.name} className="flex items-center gap-2 cursor-pointer">
@@ -9723,7 +9953,7 @@
                     <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 mb-6 sm:mb-8">
                         <div>
                             <h1 className="text-xl sm:text-2xl font-bold text-gray-900">Statut PM2</h1>
-                            <p className="text-sm sm:text-base text-gray-600 mt-1">Tous les processus PM2 en cours</p>
+                            <p className="text-sm sm:text-base text-gray-600 mt-1">Tous les processus PM2 en cours, avec le port réellement ouvert</p>
                         </div>
                         <button onClick={() => { setLoading(true); load(); }} className="flex items-center justify-center gap-2 px-4 py-2 rounded-lg bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 transition-colors text-sm">
                             <Icon name="refresh-cw" size={15} /> Rafraîchir
@@ -9740,11 +9970,12 @@
                     ) : (
                         <div className="bg-white border border-gray-200 rounded-xl overflow-hidden shadow-sm">
                             <div className="overflow-x-auto table-container">
-                                <table className="w-full min-w-[640px]">
+                                <table className="w-full min-w-[720px]">
                                     <thead>
                                         <tr className="border-b border-gray-200 bg-gray-50">
                                             <th className="px-4 sm:px-6 py-3 text-left text-xs font-medium text-gray-600 uppercase">Nom</th>
                                             <th className="px-4 sm:px-6 py-3 text-left text-xs font-medium text-gray-600 uppercase">Statut</th>
+                                            <th className="px-4 sm:px-6 py-3 text-left text-xs font-medium text-gray-600 uppercase">Port</th>
                                             <th className="px-4 sm:px-6 py-3 text-left text-xs font-medium text-gray-600 uppercase">PID</th>
                                             <th className="px-4 sm:px-6 py-3 text-left text-xs font-medium text-gray-600 uppercase">CPU</th>
                                             <th className="px-4 sm:px-6 py-3 text-left text-xs font-medium text-gray-600 uppercase">Mémoire</th>
@@ -9757,6 +9988,7 @@
                                             <tr key={i} className="hover:bg-gray-50 transition-colors">
                                                 <td className="px-4 sm:px-6 py-3 text-sm font-medium text-gray-900">{proc.name}</td>
                                                 <td className="px-4 sm:px-6 py-3"><StatusBadge status={proc.pm2_env?.status} /></td>
+                                                <td className="px-4 sm:px-6 py-3 text-sm font-medium text-sky-700">{Array.isArray(proc.listenPorts) && proc.listenPorts.length ? proc.listenPorts.join(', ') : '—'}</td>
                                                 <td className="px-4 sm:px-6 py-3 text-sm text-gray-600">{proc.pid || '-'}</td>
                                                 <td className="px-4 sm:px-6 py-3 text-sm text-gray-600">{proc.monit?.cpu != null ? `${proc.monit.cpu}%` : '-'}</td>
                                                 <td className="px-4 sm:px-6 py-3 text-sm text-gray-600">{proc.monit?.memory ? `${Math.round(proc.monit.memory / 1024 / 1024)} MB` : '-'}</td>

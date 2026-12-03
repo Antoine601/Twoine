@@ -8,6 +8,16 @@ const HOST_RE = /^[a-zA-Z0-9.:_-]+$/;
 const PATH_RE = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
 const INDEX_RE = /^[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)*$/;
 const SIZE_RE = /^\d{1,5}[kKmMgG]?$/;
+const MAX_BODY_BYTES = 5 * 1024 * 1024 * 1024;
+
+function bodySizeBytes(value) {
+    const match = String(value).trim().match(SIZE_RE);
+    if (!match) return 0;
+    const amount = Number.parseInt(match[0], 10);
+    const unit = (match[0].match(/[kKmMgG]$/) || [''])[0].toLowerCase();
+    const factor = unit === 'g' ? 1024 ** 3 : unit === 'm' ? 1024 ** 2 : unit === 'k' ? 1024 : 1;
+    return amount * factor;
+}
 const RATE_RE = /^\d{1,5}r\/[sm]$/;
 const COLOR_RE = /^#[0-9a-fA-F]{6}$/;
 const BANNER_TEXT_RE = /^[\p{L}\p{N}\s.,:!?()'\-–—%/]+$/u;
@@ -302,6 +312,9 @@ export function normalizeSiteOptions(domain, port, options = {}) {
     const clientMaxBodySize = options.clientMaxBodySize ? String(options.clientMaxBodySize).trim() : '';
     if (clientMaxBodySize && !SIZE_RE.test(clientMaxBodySize)) {
         throw new Error('Taille maximale des fichiers invalide');
+    }
+    if (clientMaxBodySize && bodySizeBytes(clientMaxBodySize) > MAX_BODY_BYTES) {
+        throw new Error('La taille maximale des fichiers ne peut pas dépasser 5 Go');
     }
     const expires = EXPIRES_VALUES.includes(options.expires) ? options.expires : 'off';
     const limitReqEnabled = asBool(options.limitReqEnabled, false);

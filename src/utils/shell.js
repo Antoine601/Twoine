@@ -181,6 +181,142 @@ export async function getPm2Logs(processName, lines = 50) {
     }
 }
 
+function rememberPort(byPid, pid, port) {
+    const key = String(pid);
+    const value = Number(port);
+    if (!key || !Number.isInteger(value) || value < 1 || value > 65535) return;
+    if (!byPid[key]) byPid[key] = [];
+    if (!byPid[key].includes(value)) byPid[key].push(value);
+}
+
+function parseLinuxListen(stdout) {
+    const byPid = {};
+    for (const line of String(stdout || '').split('\n')) {
+        if (!/LISTEN/i.test(line)) continue;
+        const beforeProcess = line.split(/users:/i)[0];
+        const tokens = beforeProcess.trim().split(/\s+/);
+        let port = null;
+        for (const token of tokens) {
+            const match = token.match(/:(\d+)$/);
+            if (match) port = Number(match[1]);
+        }
+        if (!port) continue;
+        const pids = [...line.matchAll(/pid=(\d+)/gi)].map(match => match[1]);
+        const trailing = line.match(/(\d+)\/\S+\s*$/);
+        if (trailing) pids.push(trailing[1]);
+        for (const pid of pids) rememberPort(byPid, pid, port);
+    }
+    return byPid;
+}
+
+function parseWindowsListen(stdout) {
+    const byPid = {};
+    for (const line of String(stdout || '').split('\n')) {
+        const match = line.trim().match(/^TCP\s+\S+:(\d+)\s+\S+\s+(?:LISTENING|ÉCOUTE|ECOUTE|EN\s+ÉCOUTE|EN\s+ECOUTE)\s+(\d+)\s*$/i);
+        if (match) rememberPort(byPid, match[2], match[1]);
+    }
+    return byPid;
+}
+
+/**
+ * Ports TCP en écoute, indexés par PID.
+ * @returns {Promise<Record<string, number[]>>}
+ */
+export async function getListeningPortsByPid() {
+    if (process.platform === 'win32') {
+        try {
+            const { stdout } = await execCommand('netstat -ano -p tcp');
+            return parseWindowsListen(stdout);
+        } catch {
+            return {};
+        }
+    }
+
+    for (const command of ['ss -Hltnp', 'ss -ltnp', 'netstat -ltnp']) {
+        try {
+            const { stdout } = await execCommand(command);
+            if (stdout && stdout.trim()) return parseLinuxListen(stdout);
+        } catch {
+            // Outil absent : essayer le suivant.
+        }
+    }
+    return {};
+}
+
+/**
+ * Enfants directs de chaque processus, indexés par PID parent.
+ * @returns {Promise<Record<string, string[]>>}
+ */
+export async function getProcessChildren() {
+    const children = {};
+    const add = (pid, ppid) => {
+        const parent = String(ppid);
+        const child = String(pid);
+        if (!parent || !child || parent === child) return;
+        if (!children[parent]) children[parent] = [];
+        if (!children[parent].includes(child)) children[parent].push(child);
+    };
+
+    try {
+        if (process.platform === 'win32') {
+            const { stdout } = await execCommand('powershell -NoProfile -Command "Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId | ConvertTo-Csv -NoTypeInformation -Delimiter \',\'"');
+            for (const line of stdout.split('\n')) {
+                const match = line.trim().match(/^"?(\d+)"?\s*[,;]\s*"?(\d+)"?$/);
+                if (match) add(match[1], match[2]);
+            }
+            return children;
+        }
+
+        const { stdout } = await execCommand('ps -eo pid=,ppid=');
+        for (const line of stdout.split('\n')) {
+            const match = line.trim().match(/^(\d+)\s+(\d+)$/);
+            if (match) add(match[1], match[2]);
+        }
+    } catch {
+        return children;
+    }
+    return children;
+}
+
+/**
+ * Ports en écoute du processus et de ses descendants.
+ */
+export function portsForPid(pid, byPid = {}, children = {}) {
+    const found = new Set();
+    const stack = [String(pid || '')];
+    const seen = new Set();
+    while (stack.length && seen.size < 40) {
+        const current = stack.pop();
+        if (!current || current === '0' || seen.has(current)) continue;
+        seen.add(current);
+        for (const port of byPid[current] || []) found.add(port);
+        for (const child of children[current] || []) stack.push(String(child));
+    }
+    return [...found].sort((left, right) => left - right);
+}
+
+/**
+ * Port mentionné dans une commande de démarrage, si aucun socket n'est visible.
+ */
+export function portsFromCommand(text) {
+    const found = new Set();
+    const source = String(text || '');
+    const patterns = [
+        /(?:--port|--listen|-p)\s+(\d{2,5})\b/gi,
+        /--port=(\d{2,5})\b/gi,
+        /\b(?:0\.0\.0\.0|127\.0\.0\.1|localhost|\*):(\d{2,5})\b/g,
+        /\bPORT=(\d{2,5})\b/g,
+        /\bhttp\.server\s+(\d{2,5})\b/g
+    ];
+    for (const pattern of patterns) {
+        for (const match of source.matchAll(pattern)) {
+            const port = Number(match[1]);
+            if (port >= 1 && port <= 65535) found.add(port);
+        }
+    }
+    return [...found].sort((left, right) => left - right);
+}
+
 export default {
     execSyncSafe,
     execCommand,
@@ -192,5 +328,9 @@ export default {
     testSSHConfig,
     pm2Command,
     getPm2ProcessStatus,
-    getPm2Logs
+    getPm2Logs,
+    getListeningPortsByPid,
+    getProcessChildren,
+    portsForPid,
+    portsFromCommand
 };
