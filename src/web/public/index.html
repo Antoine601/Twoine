@@ -3804,37 +3804,147 @@
             });
         }
 
-        async function collectFileEntry(entry, prefix) {
-            if (entry.isFile) {
-                const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
-                return [{ file, relativePath: prefix ? `${prefix}/${file.name}` : file.name }];
+        const ZIP_CRC_TABLE = (() => {
+            const table = new Uint32Array(256);
+            for (let n = 0; n < 256; n++) {
+                let c = n;
+                for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+                table[n] = c >>> 0;
             }
-            if (entry.isDirectory) {
-                const dirPrefix = prefix ? `${prefix}/${entry.name}` : entry.name;
-                const children = await readAllDirectoryEntries(entry.createReader());
-                const collected = [];
-                for (const child of children) collected.push(...await collectFileEntry(child, dirPrefix));
-                return collected;
-            }
-            return [];
+            return table;
+        })();
+
+        function crc32Bytes(data) {
+            let crc = 0xffffffff;
+            for (let i = 0; i < data.length; i++) crc = ZIP_CRC_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+            return (crc ^ 0xffffffff) >>> 0;
         }
 
-        function formatTransferSize(bytes) {
-            const size = Number(bytes) || 0;
-            if (size < 1024) return `${size} o`;
-            if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} Ko`;
-            if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} Mo`;
-            return `${(size / (1024 * 1024 * 1024)).toFixed(2)} Go`;
+        function zipDosTime(date) {
+            const value = date instanceof Date ? date : new Date();
+            const time = (value.getHours() << 11) | (value.getMinutes() << 5) | Math.floor(value.getSeconds() / 2);
+            const day = ((value.getFullYear() - 1980) << 9) | ((value.getMonth() + 1) << 5) | value.getDate();
+            return { time, day };
         }
 
-        function formatTransferDuration(seconds) {
-            if (!Number.isFinite(seconds) || seconds < 1) return '';
-            if (seconds < 60) return `${Math.ceil(seconds)} s`;
-            const minutes = Math.floor(seconds / 60);
-            const remain = Math.ceil(seconds % 60);
-            if (minutes < 60) return `${minutes} min ${remain} s`;
-            const hours = Math.floor(minutes / 60);
-            return `${hours} h ${minutes % 60} min`;
+        async function buildStoredZip(entries, shouldStop, onProgress) {
+            const parts = [];
+            const centrals = [];
+            const encoder = new TextEncoder();
+            let offset = 0;
+            let count = 0;
+            let contentBytes = 0;
+            for await (const item of entries) {
+                if (shouldStop?.()) throw new Error('Annulé');
+                const nameBytes = encoder.encode(item.name);
+                const data = item.directory ? new Uint8Array(0) : item.bytes;
+                if (offset + nameBytes.length + data.length + 30 > 0xffffffff) {
+                    throw new Error('Le dossier dépasse 4 Go en un seul envoi');
+                }
+                const crc = item.directory ? 0 : crc32Bytes(data);
+                const { time, day } = zipDosTime(item.date);
+                const local = new DataView(new ArrayBuffer(30));
+                local.setUint32(0, 0x04034b50, true);
+                local.setUint16(4, 20, true);
+                local.setUint16(6, 0x800, true);
+                local.setUint16(8, 0, true);
+                local.setUint16(10, time, true);
+                local.setUint16(12, day, true);
+                local.setUint32(14, crc, true);
+                local.setUint32(18, data.length, true);
+                local.setUint32(22, data.length, true);
+                local.setUint16(26, nameBytes.length, true);
+                parts.push(new Uint8Array(local.buffer), nameBytes);
+                if (data.length) parts.push(data);
+                const central = new DataView(new ArrayBuffer(46));
+                central.setUint32(0, 0x02014b50, true);
+                central.setUint16(4, 20, true);
+                central.setUint16(6, 20, true);
+                central.setUint16(8, 0x800, true);
+                central.setUint16(10, 0, true);
+                central.setUint16(12, time, true);
+                central.setUint16(14, day, true);
+                central.setUint32(16, crc, true);
+                central.setUint32(20, data.length, true);
+                central.setUint32(24, data.length, true);
+                central.setUint16(28, nameBytes.length, true);
+                central.setUint32(42, offset, true);
+                centrals.push(new Uint8Array(central.buffer), nameBytes);
+                offset += 30 + nameBytes.length + data.length;
+                count += 1;
+                if (!item.directory) contentBytes += data.length;
+                if (onProgress) onProgress(count, contentBytes);
+                if (count % 20 === 0) await new Promise(resolve => setTimeout(resolve, 0));
+            }
+            if (count === 0) throw new Error('Le dossier est vide');
+            if (count > 0xffff) throw new Error('Le dossier contient trop de fichiers pour une seule archive');
+            let centralSize = 0;
+            centrals.forEach(part => { centralSize += part.length; });
+            const eocd = new DataView(new ArrayBuffer(22));
+            eocd.setUint32(0, 0x06054b50, true);
+            eocd.setUint16(8, count, true);
+            eocd.setUint16(10, count, true);
+            eocd.setUint32(12, centralSize, true);
+            eocd.setUint32(16, offset, true);
+            parts.push(...centrals, new Uint8Array(eocd.buffer));
+            return new Blob(parts, { type: 'application/zip' });
+        }
+
+        async function* walkDirectoryEntry(entry, prefix, shouldStop) {
+            const children = await readAllDirectoryEntries(entry.createReader());
+            if (children.length === 0) {
+                yield { name: `${prefix}/`, directory: true };
+                return;
+            }
+            for (const child of children) {
+                if (shouldStop?.()) throw new Error('Annulé');
+                if (child.isFile) {
+                    const file = await new Promise((resolve, reject) => child.file(resolve, reject));
+                    yield {
+                        name: `${prefix}/${file.name}`,
+                        bytes: new Uint8Array(await file.arrayBuffer()),
+                        date: new Date(file.lastModified)
+                    };
+                } else if (child.isDirectory) {
+                    yield* walkDirectoryEntry(child, `${prefix}/${child.name}`, shouldStop);
+                }
+            }
+        }
+
+        async function* filesOfFolder(folder, shouldStop) {
+            for (const file of folder.files || []) {
+                if (shouldStop?.()) throw new Error('Annulé');
+                const relative = (file.webkitRelativePath || `${folder.name}/${file.name}`).replace(/\\/g, '/');
+                const name = relative.startsWith(`${folder.name}/`) ? relative : `${folder.name}/${file.name}`;
+                yield {
+                    name,
+                    bytes: new Uint8Array(await file.arrayBuffer()),
+                    date: new Date(file.lastModified)
+                };
+            }
+        }
+
+        function groupPickedFiles(fileList) {
+            const items = [];
+            const folders = new Map();
+            for (const file of Array.from(fileList || [])) {
+                const relative = file.webkitRelativePath || '';
+                if (!relative.includes('/')) {
+                    items.push({ kind: 'file', name: file.name, file, size: file.size || 0 });
+                    continue;
+                }
+                const top = relative.split('/')[0];
+                let folder = folders.get(top);
+                if (!folder) {
+                    folder = { kind: 'directory', name: top, files: [], size: 0, fileCount: 0 };
+                    folders.set(top, folder);
+                    items.push(folder);
+                }
+                folder.files.push(file);
+                folder.size += file.size || 0;
+                folder.fileCount += 1;
+            }
+            return items;
         }
 
         async function collectDataTransfer(dataTransfer) {
@@ -3844,27 +3954,29 @@
             for (const item of items) {
                 if (item.kind && item.kind !== 'file') continue;
                 const entry = typeof item.webkitGetAsEntry === 'function' ? item.webkitGetAsEntry() : null;
-                if (entry) {
-                    entries.push(entry);
-                } else if (typeof item.getAsFile === 'function') {
+                if (entry) entries.push(entry);
+                else if (typeof item.getAsFile === 'function') {
                     const file = item.getAsFile();
                     if (file) looseFiles.push(file);
                 }
             }
-            const collected = [];
-            for (const entry of entries) {
-                collected.push(...await collectFileEntry(entry, ''));
-            }
             if (entries.length === 0) {
                 const files = looseFiles.length ? looseFiles : Array.from(dataTransfer?.files || []);
-                for (const file of files) {
-                    collected.push({ file, relativePath: file.webkitRelativePath || file.name });
+                return groupPickedFiles(files);
+            }
+            const collected = [];
+            for (const entry of entries) {
+                if (entry.isDirectory) {
+                    collected.push({ kind: 'directory', name: entry.name, entry });
+                } else if (entry.isFile) {
+                    const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+                    collected.push({ kind: 'file', name: file.name, file, size: file.size || 0 });
                 }
             }
             return collected;
         }
 
-        function uploadOneFile({ projectName, directory, file, relativePath, onProgress, register }) {
+        function uploadOneFile({ projectName, directory, file, relativePath, archive, folderName, onProgress, register }) {
             return new Promise((resolve, reject) => {
                 const xhr = new XMLHttpRequest();
                 if (register) register(xhr);
@@ -3872,6 +3984,10 @@
                 formData.append('path', directory || '');
                 formData.append('files', file, file.name);
                 formData.append('relativePath_0', relativePath || file.name);
+                if (archive) {
+                    formData.append('archive', '1');
+                    formData.append('folderName', folderName || relativePath || '');
+                }
                 xhr.open('POST', `/api/projects/${projectName}/files/upload`);
                 const headers = getAuthHeaders();
                 Object.entries(headers).forEach(([key, value]) => xhr.setRequestHeader(key, value));
@@ -3901,6 +4017,24 @@
             });
         }
 
+        function formatTransferSize(bytes) {
+            const size = Number(bytes) || 0;
+            if (size < 1024) return `${size} o`;
+            if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} Ko`;
+            if (size < 1024 * 1024 * 1024) return `${(size / (1024 * 1024)).toFixed(1)} Mo`;
+            return `${(size / (1024 * 1024 * 1024)).toFixed(2)} Go`;
+        }
+
+        function formatTransferDuration(seconds) {
+            if (!Number.isFinite(seconds) || seconds < 1) return '';
+            if (seconds < 60) return `${Math.ceil(seconds)} s`;
+            const minutes = Math.floor(seconds / 60);
+            const remain = Math.ceil(seconds % 60);
+            if (minutes < 60) return `${minutes} min ${remain} s`;
+            const hours = Math.floor(minutes / 60);
+            return `${hours} h ${minutes % 60} min`;
+        }
+
         // ============================================
         // SFTP Browser Page
         // ============================================
@@ -3918,6 +4052,7 @@
             const [isDragOver, setIsDragOver] = useState(false);
             const [preparingDrop, setPreparingDrop] = useState(false);
             const [uploads, setUploads] = useState([]);
+            const [visibleCount, setVisibleCount] = useState(100);
             const dropZoneRef = useRef(null);
             const uploadsRef = useRef([]);
             const activeUploadsRef = useRef(0);
@@ -3938,6 +4073,7 @@
             }, [projectName]);
 
             useEffect(() => { loadFiles(currentPath); }, [loadFiles, currentPath]);
+            useEffect(() => { setVisibleCount(100); }, [currentPath]);
             useEffect(() => {
                 function keepFilesInPage(event) {
                     if (Array.from(event.dataTransfer?.types || []).includes('Files')) event.preventDefault();
@@ -3970,12 +4106,15 @@
                 setUploads(uploadsRef.current.map(job => ({
                     id: job.id,
                     name: job.relativePath,
+                    kind: job.kind,
                     size: job.size,
                     loaded: job.loaded,
                     percent: job.percent,
                     status: job.status,
                     error: job.error,
-                    speed: job.speed || 0
+                    speed: job.speed || 0,
+                    detail: job.detail || '',
+                    fileCount: job.fileCount || 0
                 })));
             }
 
@@ -3986,7 +4125,7 @@
                 uploadNotifiedRef.current = true;
                 const done = jobs.filter(job => job.status === 'done').length;
                 const failed = jobs.filter(job => job.status === 'error').length;
-                if (failed === 0) showToast(`${done} fichier(s) uploadé(s)`, 'success');
+                if (failed === 0) showToast(`${done} élément(s) envoyé(s)`, 'success');
                 else showToast(`${done} réussi(s), ${failed} en erreur`, done ? 'warning' : 'error');
                 loadFiles(currentPathRef.current, { silent: true });
             }
@@ -4002,35 +4141,19 @@
                     job.startedAt = Date.now();
                     activeUploadsRef.current += 1;
                     publishUploads(true);
-                    uploadOneFile({
-                        projectName,
-                        directory: job.directory,
-                        file: job.file,
-                        relativePath: job.relativePath,
-                        register: (xhr) => { job.xhr = xhr; },
-                        onProgress: (loaded, total) => {
-                            const now = Date.now();
-                            const elapsed = Math.max((now - (job.speedAt || job.startedAt)) / 1000, 0.001);
-                            const delta = Math.max(0, loaded - (job.speedLoaded || 0));
-                            if (!job.speedAt || now - job.speedAt > 400) {
-                                job.speed = delta / elapsed;
-                                job.speedAt = now;
-                                job.speedLoaded = loaded;
-                            }
-                            job.loaded = job.size > 0 ? Math.min(loaded, job.size) : loaded;
-                            job.percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
-                            publishUploads(false);
-                        }
-                    }).then(() => {
+                    runUploadJob(job).then(() => {
                         job.status = 'done';
                         job.percent = 100;
                         job.loaded = job.size;
+                        job.detail = '';
                         job.error = '';
                     }).catch((error) => {
                         job.status = 'error';
                         job.error = error.message || 'Erreur';
                     }).finally(() => {
                         job.xhr = null;
+                        job.entry = null;
+                        job.files = null;
                         activeUploadsRef.current = Math.max(0, activeUploadsRef.current - 1);
                         publishUploads(true);
                         pumpUploads();
@@ -4038,18 +4161,68 @@
                 }
             }
 
+            async function runUploadJob(job) {
+                let file = job.file;
+                if (job.kind === 'directory') {
+                    job.detail = 'Préparation du dossier…';
+                    publishUploads(true);
+                    const source = job.entry
+                        ? walkDirectoryEntry(job.entry, job.relativePath, () => job.cancelled)
+                        : filesOfFolder(job, () => job.cancelled);
+                    const blob = await buildStoredZip(source, () => job.cancelled, (count, bytes) => {
+                        job.fileCount = count;
+                        job.size = bytes;
+                        job.detail = `Préparation du dossier · ${count} élément(s)`;
+                        publishUploads(false);
+                    });
+                    if (job.cancelled) throw new Error('Annulé');
+                    file = new File([blob], `${job.relativePath}.zip`, { type: 'application/zip' });
+                    job.size = file.size;
+                    job.detail = job.fileCount ? `Dossier · ${job.fileCount} élément(s)` : 'Dossier';
+                    publishUploads(true);
+                }
+                await uploadOneFile({
+                    projectName,
+                    directory: job.directory,
+                    file,
+                    relativePath: job.relativePath,
+                    archive: job.kind === 'directory',
+                    folderName: job.kind === 'directory' ? job.relativePath : '',
+                    register: (xhr) => { job.xhr = xhr; },
+                    onProgress: (loaded, total) => {
+                        const now = Date.now();
+                        const elapsed = Math.max((now - (job.speedAt || job.startedAt)) / 1000, 0.001);
+                        const delta = Math.max(0, loaded - (job.speedLoaded || 0));
+                        if (!job.speedAt || now - job.speedAt > 400) {
+                            job.speed = delta / elapsed;
+                            job.speedAt = now;
+                            job.speedLoaded = loaded;
+                        }
+                        job.loaded = job.size > 0 ? Math.min(loaded, job.size) : loaded;
+                        job.percent = total > 0 ? Math.min(100, Math.round((loaded / total) * 100)) : 0;
+                        publishUploads(false);
+                    }
+                });
+            }
+
             function enqueueUploads(entries, directory = currentPathRef.current) {
-                const jobs = entries.filter(entry => entry?.file).map((entry, index) => ({
+                const jobs = entries.filter(entry => entry && (entry.file || entry.kind === 'directory')).map((entry, index) => ({
                     id: `${Date.now()}-${index}-${Math.random().toString(36).slice(2, 8)}`,
-                    file: entry.file,
-                    relativePath: entry.relativePath || entry.file.name,
+                    kind: entry.kind || 'file',
+                    file: entry.file || null,
+                    files: entry.files || null,
+                    entry: entry.entry || null,
+                    relativePath: entry.name || entry.relativePath || entry.file?.name,
                     directory: directory || '',
-                    size: entry.file.size || 0,
+                    size: entry.size || entry.file?.size || 0,
+                    fileCount: entry.fileCount || 0,
                     loaded: 0,
                     percent: 0,
                     status: 'pending',
                     error: '',
-                    speed: 0
+                    detail: entry.kind === 'directory' ? 'Dossier' : '',
+                    speed: 0,
+                    cancelled: false
                 }));
                 if (jobs.length === 0) {
                     showToast('Aucun fichier à envoyer', 'warning');
@@ -4067,11 +4240,13 @@
                 if (job.status === 'pending') {
                     job.status = 'error';
                     job.error = 'Annulé';
+                    job.cancelled = true;
                     publishUploads(true);
                     notifyUploadsFinished();
                     return;
                 }
                 if (job.xhr) job.xhr.abort();
+                else job.cancelled = true;
             }
 
             function cancelAllUploads() {
@@ -4079,8 +4254,10 @@
                     if (job.status === 'pending') {
                         job.status = 'error';
                         job.error = 'Annulé';
-                    } else if (job.status === 'uploading' && job.xhr) {
-                        job.xhr.abort();
+                        job.cancelled = true;
+                    } else if (job.status === 'uploading') {
+                        job.cancelled = true;
+                        if (job.xhr) job.xhr.abort();
                     }
                 });
                 publishUploads(true);
@@ -4190,18 +4367,22 @@
             const uploadEta = uploadStats.speed > 0 ? formatTransferDuration((uploadStats.bytes - uploadStats.loaded) / uploadStats.speed) : '';
             const activeUploads = uploads.filter(item => item.status === 'uploading');
             const otherUploads = uploads.filter(item => item.status !== 'uploading');
+            const visibleOtherUploads = otherUploads.slice(0, 40);
+            const hiddenUploadCount = otherUploads.length - visibleOtherUploads.length;
+            const visibleFiles = files.slice(0, visibleCount);
 
             function renderUploadRow(item) {
                 const barClass = item.status === 'error' ? 'bg-red-500' : item.status === 'done' ? 'bg-emerald-500' : 'bg-primary-600';
-                const label = item.status === 'done' ? 'Terminé' : item.status === 'error' ? 'Erreur' : item.status === 'pending' ? 'En attente' : `${item.percent}%`;
+                const preparing = item.status === 'uploading' && item.percent === 0 && item.detail;
+                const label = item.status === 'done' ? 'Terminé' : item.status === 'error' ? 'Erreur' : item.status === 'pending' ? 'En attente' : preparing ? 'Préparation' : `${item.percent}%`;
                 return (
                     <div key={item.id} className="px-4 py-2.5">
                         <div className="flex items-center gap-3">
-                            <Icon name={item.status === 'error' ? 'alert-circle' : item.status === 'done' ? 'check-circle' : 'file'} size={14} className={item.status === 'error' ? 'text-red-500 shrink-0' : item.status === 'done' ? 'text-emerald-500 shrink-0' : 'text-gray-400 shrink-0'} />
+                            <Icon name={item.status === 'error' ? 'alert-circle' : item.status === 'done' ? 'check-circle' : item.kind === 'directory' ? 'folder' : 'file'} size={14} className={item.status === 'error' ? 'text-red-500 shrink-0' : item.status === 'done' ? 'text-emerald-500 shrink-0' : item.kind === 'directory' ? 'text-primary-500 shrink-0' : 'text-gray-400 shrink-0'} />
                             <p className="text-xs text-gray-800 truncate flex-1" title={item.name}>{item.name}</p>
                             <span className="text-xs text-gray-500 shrink-0">{label}</span>
                             {(item.status === 'pending' || item.status === 'uploading') && (
-                                <button type="button" onClick={() => cancelUpload(item.id)} className="text-gray-400 hover:text-red-600 shrink-0" title="Annuler ce fichier">
+                                <button type="button" onClick={() => cancelUpload(item.id)} className="text-gray-400 hover:text-red-600 shrink-0" title="Annuler">
                                     <Icon name="x" size={13} />
                                 </button>
                             )}
@@ -4210,8 +4391,9 @@
                             <div className={`h-1.5 rounded-full transition-all duration-150 ${barClass}`} style={{ width: `${item.status === 'done' ? 100 : item.percent}%` }}></div>
                         </div>
                         <p className="text-[11px] text-gray-400 mt-1 truncate">
+                            {item.detail ? `${item.detail} · ` : ''}
                             {formatTransferSize(item.status === 'done' ? item.size : item.loaded)} / {formatTransferSize(item.size)}
-                            {item.status === 'uploading' && item.speed > 0 ? ` · ${formatTransferSize(item.speed)}/s` : ''}
+                            {item.status === 'uploading' && item.speed > 0 && !preparing ? ` · ${formatTransferSize(item.speed)}/s` : ''}
                             {item.error ? ` · ${item.error}` : ''}
                         </p>
                     </div>
@@ -4224,7 +4406,7 @@
                         <div className="absolute inset-0 z-20 flex flex-col items-center justify-center bg-primary-50/90 border-2 border-dashed border-primary-400 rounded-xl pointer-events-none">
                             <Icon name="upload-cloud" size={52} className="text-primary-500 mb-3" />
                             <p className="text-primary-700 font-semibold text-lg">Déposer les fichiers et dossiers</p>
-                            <p className="text-primary-500 text-sm mt-1">Plusieurs fichiers et dossiers entiers sont acceptés</p>
+                            <p className="text-primary-500 text-sm mt-1">Un dossier est envoyé tel quel, sans lister chaque fichier</p>
                         </div>
                     )}
                     <button onClick={() => onNavigate('project-detail', projectName)} className="flex items-center gap-1 text-gray-600 hover:text-gray-900 text-sm mb-6 transition-colors">
@@ -4314,7 +4496,10 @@
                             )}
                             {otherUploads.length > 0 && (
                                 <div className="max-h-72 overflow-y-auto divide-y divide-gray-100">
-                                    {otherUploads.map(renderUploadRow)}
+                                    {visibleOtherUploads.map(renderUploadRow)}
+                                    {hiddenUploadCount > 0 && (
+                                        <p className="px-4 py-2 text-xs text-gray-400">{hiddenUploadCount} autre(s) élément(s) en file, non affichés pour garder la page fluide</p>
+                                    )}
                                 </div>
                             )}
                         </div>
@@ -4360,7 +4545,7 @@
                                             </td>
                                         </tr>
                                     ) : (
-                                        files.map(file => (
+                                        visibleFiles.map(file => (
                                             <tr key={file.path} className={`hover:bg-gray-50 transition-colors ${selectedItems.includes(file.path) ? 'bg-primary-50' : ''}`}>
                                                 <td className="px-4 py-3">
                                                     <input
@@ -4402,6 +4587,13 @@
                                     )}
                                 </tbody>
                             </table>
+                            {files.length > visibleFiles.length && (
+                                <div className="px-4 py-3 border-t border-gray-100 bg-white text-center">
+                                    <button type="button" onClick={() => setVisibleCount(count => count + 100)} className="text-sm font-medium text-primary-700 hover:text-primary-800">
+                                        Afficher 100 de plus · {visibleFiles.length} / {files.length}
+                                    </button>
+                                </div>
+                            )}
                             {!isDragOver && (
                                 <div className="px-4 py-2 border-t border-gray-100 bg-gray-50 text-xs text-gray-400 flex items-center gap-1.5">
                                     <Icon name="upload-cloud" size={12} /> Glissez-déposez des fichiers ou dossiers ici pour les uploader
@@ -4444,10 +4636,7 @@
             const folderInputRef = useRef(null);
 
             function appendFiles(fileList) {
-                const incoming = Array.from(fileList || []).map(file => ({
-                    file,
-                    relativePath: file.webkitRelativePath || file.name
-                }));
+                const incoming = groupPickedFiles(fileList);
                 if (incoming.length === 0) return;
                 setSelectedEntries(prev => [...prev, ...incoming]);
             }
@@ -4473,7 +4662,8 @@
                 onClose();
             }
 
-            const totalSize = selectedEntries.reduce((sum, entry) => sum + entry.file.size, 0);
+            const totalSize = selectedEntries.reduce((sum, entry) => sum + (entry.size || entry.file?.size || 0), 0);
+            const folderCount = selectedEntries.filter(entry => entry.kind === 'directory').length;
 
             return (
                 <Modal title={`Upload vers ${currentPath || 'sites'}`} onClose={onClose}>
@@ -4497,7 +4687,7 @@
                         >
                             <Icon name="upload-cloud" size={36} className="mx-auto mb-2 text-gray-400" />
                             <p className="text-sm text-gray-700 font-medium">{readingDrop ? 'Lecture des dossiers...' : 'Déposez plusieurs fichiers et dossiers ici'}</p>
-                            <p className="text-xs text-gray-500 mt-1">Vous pouvez lâcher plusieurs fichiers et des dossiers entiers en une fois. La progression de chaque fichier s'affiche ensuite dans l'explorateur.</p>
+                            <p className="text-xs text-gray-500 mt-1">Un dossier déposé reste un seul élément. Son contenu est envoyé avec lui, sans recréer une ligne par fichier.</p>
                             <input ref={fileInputRef} type="file" multiple onChange={event => { appendFiles(event.target.files); event.target.value = ''; }} className="hidden" />
                             <input ref={folderInputRef} type="file" multiple webkitdirectory="" directory="" onChange={event => { appendFiles(event.target.files); event.target.value = ''; }} className="hidden" />
                         </div>
@@ -4506,14 +4696,19 @@
                             <div className="bg-gray-50 rounded-lg border border-gray-200 p-3">
                                 <div className="flex items-center justify-between mb-2">
                                     <p className="text-xs font-medium text-gray-700">
-                                        {selectedEntries.length} fichier(s) — {formatTransferSize(totalSize)}
+                                        {selectedEntries.length} élément(s){folderCount ? ` dont ${folderCount} dossier(s)` : ''}{totalSize ? ` — ${formatTransferSize(totalSize)}` : ''}
                                     </p>
                                     <button type="button" onClick={() => setSelectedEntries([])} className="text-xs text-gray-500 hover:text-red-600">Vider</button>
                                 </div>
                                 <div className="max-h-40 overflow-y-auto space-y-0.5">
-                                    {selectedEntries.map((entry, i) => (
-                                        <p key={`${entry.relativePath}-${i}`} className="text-xs text-gray-500 truncate">{entry.relativePath} · {formatTransferSize(entry.file.size)}</p>
+                                    {selectedEntries.slice(0, 40).map((entry, i) => (
+                                        <p key={`${entry.name || entry.relativePath}-${i}`} className="text-xs text-gray-500 truncate">
+                                            {entry.kind === 'directory' ? `Dossier ${entry.name}` : (entry.name || entry.file?.name)}
+                                            {entry.fileCount ? ` · ${entry.fileCount} fichier(s)` : ''}
+                                            {(entry.size || entry.file?.size) ? ` · ${formatTransferSize(entry.size || entry.file.size)}` : ''}
+                                        </p>
                                     ))}
+                                    {selectedEntries.length > 40 && <p className="text-xs text-gray-400">et {selectedEntries.length - 40} autre(s)</p>}
                                 </div>
                             </div>
                         )}

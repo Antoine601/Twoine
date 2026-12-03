@@ -954,7 +954,22 @@ router.post('/projects/:name/files/upload', receiveUpload, async (req, res) => {
         const uploadedFiles = [];
         const errors = [];
 
-        for (let i = 0; i < received.length; i++) {
+        if (req.body.archive === '1') {
+            const archive = received[0];
+            try {
+                const extracted = await fileManager.extractZipArchive(projectPath, relativePath, archive.path);
+                if (extracted === 0 && !req.body.folderName) {
+                    throw new Error('Le dossier ne contient aucun fichier');
+                }
+                uploadedFiles.push(req.body.folderName || archive.originalname);
+            } catch (error) {
+                errors.push({ file: archive.originalname, error: error.message });
+            } finally {
+                fs.promises.unlink(archive.path).catch(() => {});
+            }
+        }
+
+        for (let i = 0; i < received.length && req.body.archive !== '1'; i++) {
             const file = received[i];
             try {
                 const fileRelativePath = req.body[`relativePath_${i}`] || file.originalname;

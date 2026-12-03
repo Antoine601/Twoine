@@ -4,6 +4,7 @@
 
 import fs from 'fs';
 import path from 'path';
+import zlib from 'zlib';
 import { pipeline } from 'stream/promises';
 import { promisify } from 'util';
 
@@ -175,6 +176,118 @@ async function saveUploadedFile(projectPath, relativePath, tempFilePath) {
     return { success: true };
 }
 
+function resolveDirectory(projectPath, relativePath) {
+    const root = path.resolve(projectPath);
+    const parts = String(relativePath || '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .filter(part => part && part !== '.' && part !== '..');
+    const fullPath = parts.length ? path.resolve(root, ...parts) : root;
+    if (fullPath !== root && !fullPath.startsWith(root + path.sep)) {
+        throw new Error('Accès refusé : chemin invalide');
+    }
+    return fullPath;
+}
+
+async function readExact(fh, position, length) {
+    const buffer = Buffer.alloc(length);
+    let offset = 0;
+    while (offset < length) {
+        const { bytesRead } = await fh.read(buffer, offset, length - offset, position + offset);
+        if (bytesRead === 0) throw new Error('Archive zip tronquée');
+        offset += bytesRead;
+    }
+    return buffer;
+}
+
+/**
+ * Extrait une archive zip (stockée ou déflatée) dans un dossier du projet.
+ * Une seule archive recrée le dossier, au lieu d'un envoi par fichier.
+ */
+async function extractZipArchive(projectPath, destinationRelative, zipPath) {
+    const destination = resolveDirectory(projectPath, destinationRelative);
+    await fs.promises.mkdir(destination, { recursive: true });
+    const fh = await fs.promises.open(zipPath, 'r');
+    try {
+        const stat = await fh.stat();
+        if (stat.size < 22) throw new Error('Archive zip invalide');
+        const tailSize = Math.min(stat.size, 22 + 65535);
+        const tail = await readExact(fh, stat.size - tailSize, tailSize);
+        let eocd = -1;
+        for (let i = tail.length - 22; i >= 0; i--) {
+            if (tail.readUInt32LE(i) === 0x06054b50) {
+                eocd = i;
+                break;
+            }
+        }
+        if (eocd < 0) throw new Error('Archive zip invalide');
+        const entryCount = tail.readUInt16LE(eocd + 10);
+        const centralSize = tail.readUInt32LE(eocd + 12);
+        const centralOffset = tail.readUInt32LE(eocd + 16);
+        if (entryCount === 0xffff || centralOffset === 0xffffffff || centralSize === 0xffffffff) {
+            throw new Error('Cette archive dépasse 4 Go');
+        }
+        const central = await readExact(fh, centralOffset, centralSize);
+        let cursor = 0;
+        let extracted = 0;
+        for (let index = 0; index < entryCount; index++) {
+            if (cursor + 46 > central.length || central.readUInt32LE(cursor) !== 0x02014b50) {
+                throw new Error('Archive zip invalide');
+            }
+            const method = central.readUInt16LE(cursor + 10);
+            const compressedSize = central.readUInt32LE(cursor + 20);
+            const nameLength = central.readUInt16LE(cursor + 28);
+            const extraLength = central.readUInt16LE(cursor + 30);
+            const commentLength = central.readUInt16LE(cursor + 32);
+            const localOffset = central.readUInt32LE(cursor + 42);
+            const name = central.slice(cursor + 46, cursor + 46 + nameLength).toString('utf8');
+            cursor += 46 + nameLength + extraLength + commentLength;
+            const isDirectory = name.endsWith('/');
+            const parts = name.replace(/\\/g, '/').split('/').filter(part => part && part !== '.' && part !== '..');
+            if (parts.length === 0) continue;
+            const outPath = path.resolve(destination, ...parts);
+            if (outPath !== destination && !outPath.startsWith(destination + path.sep)) {
+                throw new Error('Accès refusé : chemin invalide dans l\'archive');
+            }
+            if (isDirectory) {
+                await fs.promises.mkdir(outPath, { recursive: true });
+                continue;
+            }
+            const localHead = await readExact(fh, localOffset, 30);
+            if (localHead.readUInt32LE(0) !== 0x04034b50) throw new Error('Archive zip invalide');
+            const dataOffset = localOffset + 30 + localHead.readUInt16LE(26) + localHead.readUInt16LE(28);
+            await fs.promises.mkdir(path.dirname(outPath), { recursive: true });
+            if (method === 0) {
+                const out = await fs.promises.open(outPath, 'w');
+                try {
+                    let remaining = compressedSize;
+                    let position = dataOffset;
+                    const chunk = Buffer.alloc(1024 * 1024);
+                    while (remaining > 0) {
+                        const size = Math.min(chunk.length, remaining);
+                        const { bytesRead } = await fh.read(chunk, 0, size, position);
+                        if (bytesRead === 0) throw new Error('Archive zip tronquée');
+                        await out.write(chunk, 0, bytesRead);
+                        remaining -= bytesRead;
+                        position += bytesRead;
+                    }
+                } finally {
+                    await out.close();
+                }
+            } else if (method === 8) {
+                const compressed = await readExact(fh, dataOffset, compressedSize);
+                await fs.promises.writeFile(outPath, zlib.inflateRawSync(compressed));
+            } else {
+                throw new Error('Compression de l\'archive non prise en charge');
+            }
+            extracted += 1;
+        }
+        return extracted;
+    } finally {
+        await fh.close();
+    }
+}
+
 /**
  * Écrit un fichier
  */
@@ -249,5 +362,6 @@ export default {
     readFile,
     writeFile,
     saveUploadedFile,
+    extractZipArchive,
     getFileInfo
 };
