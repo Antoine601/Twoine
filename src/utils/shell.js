@@ -4,6 +4,8 @@
 
 import { exec, execSync, spawn } from 'child_process';
 import { promisify } from 'util';
+import fs from 'fs';
+import path from 'path';
 import logger from './logger.js';
 
 const execAsync = promisify(exec);
@@ -298,6 +300,136 @@ export function portsForPid(pid, byPid = {}, children = {}) {
 /**
  * Port mentionné dans une commande de démarrage, si aucun socket n'est visible.
  */
+function readLinuxCwd(pid) {
+    try {
+        return fs.readlinkSync(`/proc/${pid}/cwd`);
+    } catch {
+        return '';
+    }
+}
+
+function readLinuxPortEnv(pid) {
+    try {
+        const text = fs.readFileSync(`/proc/${pid}/environ`, 'utf8');
+        const match = text.match(/(?:^|\0)PORT=(\d{2,5})(?:\0|$)/);
+        const port = match ? Number(match[1]) : null;
+        return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+    } catch {
+        return null;
+    }
+}
+
+function listeningInodes() {
+    const portsByInode = {};
+    for (const file of ['/proc/net/tcp', '/proc/net/tcp6']) {
+        let text = '';
+        try {
+            text = fs.readFileSync(file, 'utf8');
+        } catch {
+            continue;
+        }
+        for (const line of text.split('\n').slice(1)) {
+            const parts = line.trim().split(/\s+/);
+            if (parts.length < 10 || parts[3] !== '0A') continue;
+            const portHex = (parts[1] || '').split(':')[1];
+            const port = Number.parseInt(portHex, 16);
+            const inode = parts[9];
+            if (inode && Number.isInteger(port) && port >= 1 && port <= 65535) {
+                portsByInode[inode] = port;
+            }
+        }
+    }
+    return portsByInode;
+}
+
+function portsFromProc(pid, portsByInode) {
+    const found = [];
+    let entries = [];
+    try {
+        entries = fs.readdirSync(`/proc/${pid}/fd`);
+    } catch {
+        return found;
+    }
+    for (const entry of entries) {
+        try {
+            const target = fs.readlinkSync(`/proc/${pid}/fd/${entry}`);
+            const match = String(target).match(/^socket:\[(\d+)\]$/);
+            const port = match ? portsByInode[match[1]] : null;
+            if (port && !found.includes(port)) found.push(port);
+        } catch {
+            // Descripteur inaccessible.
+        }
+    }
+    return found;
+}
+
+function processTree(pid, children = {}) {
+    const found = [];
+    const stack = [String(pid || '')];
+    const seen = new Set();
+    while (stack.length && seen.size < 60) {
+        const current = stack.pop();
+        if (!current || current === '0' || seen.has(current)) continue;
+        seen.add(current);
+        found.push(current);
+        for (const child of children[current] || []) stack.push(String(child));
+    }
+    return found;
+}
+
+/**
+ * Complète les ports en écoute quand ss ou netstat ne montrent pas le PID.
+ */
+export function enrichListeningPorts(byPid = {}, children = {}) {
+    if (process.platform === 'win32') return byPid;
+    const portsByInode = listeningInodes();
+    if (!Object.keys(portsByInode).length) return byPid;
+    const pids = new Set(Object.keys(byPid));
+    for (const [parent, list] of Object.entries(children)) {
+        pids.add(String(parent));
+        for (const child of list || []) pids.add(String(child));
+    }
+    if (!Object.keys(byPid).length) {
+        try {
+            for (const name of fs.readdirSync('/proc')) {
+                if (/^\d+$/.test(name)) pids.add(name);
+            }
+        } catch {
+            // /proc indisponible.
+        }
+    }
+    for (const pid of pids) {
+        for (const port of portsFromProc(pid, portsByInode)) rememberPort(byPid, pid, port);
+    }
+    return byPid;
+}
+
+export function portsForDirectory(directory, byPid = {}, children = {}) {
+    if (!directory || process.platform === 'win32') return [];
+    const wanted = path.resolve(directory);
+    const found = new Set();
+    const candidates = new Set([...Object.keys(byPid), ...Object.keys(children)]);
+    for (const pid of candidates) {
+        const cwd = readLinuxCwd(pid);
+        if (!cwd) continue;
+        const resolved = path.resolve(cwd);
+        if (resolved !== wanted && !resolved.startsWith(wanted + path.sep)) continue;
+        for (const port of portsForPid(pid, byPid, children)) found.add(port);
+        const envPort = readLinuxPortEnv(pid);
+        if (envPort) found.add(envPort);
+    }
+    return [...found].sort((left, right) => left - right);
+}
+
+export function portFromProcessTree(pid, children = {}) {
+    if (process.platform === 'win32') return null;
+    for (const current of processTree(pid, children)) {
+        const port = readLinuxPortEnv(current);
+        if (port) return port;
+    }
+    return null;
+}
+
 export function portsFromCommand(text) {
     const found = new Set();
     const source = String(text || '');
@@ -332,5 +464,8 @@ export default {
     getListeningPortsByPid,
     getProcessChildren,
     portsForPid,
+    enrichListeningPorts,
+    portsForDirectory,
+    portFromProcessTree,
     portsFromCommand
 };

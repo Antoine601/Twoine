@@ -102,13 +102,53 @@ function portFromText(text) {
     return found.length ? found[0] : null;
 }
 
+function validPort(value) {
+    const port = Number(value);
+    return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
+}
+
 function readEnvPort(directory) {
-    for (const name of ['.env', '.env.local', '.env.production']) {
+    for (const name of ['.env', '.env.local', '.env.production', '.env.development']) {
         const text = readTextFile(path.join(directory, name), 50000);
-        const match = text.match(/^\s*PORT\s*=\s*(\d{2,5})\s*$/m);
-        if (match) {
-            const port = Number(match[1]);
-            if (port >= 1 && port <= 65535) return port;
+        const match = text.match(/^\s*(?:PORT|VITE_PORT|NEXT_PORT)\s*=\s*["']?(\d{2,5})["']?\s*$/m);
+        const port = match ? validPort(match[1]) : null;
+        if (port) return port;
+    }
+    return null;
+}
+
+function detectPortFromDirectory(directory) {
+    const envPort = readEnvPort(directory);
+    if (envPort) return envPort;
+
+    const pkg = readJsonFile(path.join(directory, 'package.json'));
+    const scripts = pkg?.scripts || {};
+    const scriptPort = portFromText(`${scripts.start || ''} ${scripts.dev || ''} ${scripts.preview || ''} ${scripts.serve || ''}`);
+    if (scriptPort) return scriptPort;
+
+    const files = [
+        'vite.config.js', 'vite.config.ts', 'vite.config.mjs', 'vite.config.cjs',
+        'next.config.js', 'next.config.mjs', 'next.config.ts',
+        'server.js', 'app.js', 'index.js', 'server.ts', 'app.ts',
+        'ecosystem.config.js', 'ecosystem.config.cjs',
+        'manage.py', 'app.py', 'main.py'
+    ];
+    const patterns = [
+        /(?:server|preview)\s*:\s*\{[\s\S]{0,240}?\bport\s*:\s*(\d{2,5})/,
+        /\bport\s*[:=]\s*["']?(\d{2,5})/,
+        /\.listen\(\s*(\d{2,5})/,
+        /\b(?:PORT|port)\s*(?:\|\||\?\?)\s*(\d{2,5})/,
+        /(?:--port|--listen|-p)\s+(\d{2,5})/,
+        /--port=(\d{2,5})/,
+        /0\.0\.0\.0:(\d{2,5})/
+    ];
+    for (const name of files) {
+        const text = readTextFile(path.join(directory, name), 40000);
+        if (!text) continue;
+        for (const pattern of patterns) {
+            const match = text.match(pattern);
+            const port = match ? validPort(match[1]) : null;
+            if (port) return port;
         }
     }
     return null;
@@ -136,7 +176,8 @@ function detectionResult(runtime, fields, directoryExists, note) {
         prodCommand: hasStartModes ? prodCommand : (prodCommand || devCommand),
         hasStartModes,
         port: fields.port,
-        note
+        portDetected: !!fields.portDetected,
+        note: fields.port ? `${note} Port ${fields.port}.` : note
     };
 }
 
@@ -234,9 +275,9 @@ function detectNode(directory, variant, portHint, directoryExists) {
         }
     }
 
-    const envPort = directoryExists ? readEnvPort(directory) : null;
+    const filePort = directoryExists ? detectPortFromDirectory(directory) : null;
     const scriptPort = portFromText(`${scripts.start || ''} ${scripts.dev || ''} ${scripts.preview || ''}`);
-    let port = envPort || scriptPort || portHint || (kind === 'vite' ? 5173 : 3000);
+    let port = filePort || scriptPort || portHint || (kind === 'vite' ? 5173 : 3000);
     const setupCommand = hasPackage ? installCommand(manager) : '';
     let buildCommand = scripts.build ? runScript(manager, 'build') : '';
     let startCommand = 'npm start';
@@ -244,12 +285,12 @@ function detectNode(directory, variant, portHint, directoryExists) {
     if (kind === 'next') {
         startCommand = scripts.start ? runScript(manager, 'start') : 'npx next start';
         if (!buildCommand && hasPackage) buildCommand = 'npx next build';
-        port = envPort || scriptPort || portHint || 3000;
+        port = filePort || scriptPort || portHint || 3000;
     } else if (kind === 'vite') {
         if (scripts.dev) startCommand = runScript(manager, 'dev');
         else if (scripts.preview) startCommand = runScript(manager, 'preview');
         else startCommand = `npx vite --host 0.0.0.0 --port ${port}`;
-        port = envPort || scriptPort || portHint || 5173;
+        port = filePort || scriptPort || portHint || 5173;
     } else if (kind === 'express') {
         if (scripts.start) startCommand = runScript(manager, 'start');
         else if (directoryExists && fileExists(directory, 'server.js')) startCommand = 'node server.js';
@@ -286,11 +327,12 @@ function detectNode(directory, variant, portHint, directoryExists) {
             ? `${labels[kind] || 'Node.js'} détecté${scripts.build ? ', avec un script de build' : ''}${devCommand && prodCommand && devCommand !== prodCommand ? ', avec une commande de développement et une de production' : ''}.`
             : 'Aucun package.json trouvé. Commande Node.js proposée par défaut.')
         : 'Dossier introuvable. Commandes Node.js proposées par défaut.';
-    return detectionResult('nodejs', { setupCommand, buildCommand, startCommand: prodCommand, prodCommand, devCommand, port }, directoryExists, note);
+    return detectionResult('nodejs', { setupCommand, buildCommand, startCommand: prodCommand, prodCommand, devCommand, port, portDetected: !!(filePort || scriptPort) }, directoryExists, note);
 }
 
 function detectPython(directory, variant, portHint, directoryExists) {
-    const port = portHint || 8000;
+    const detectedPort = directoryExists ? detectPortFromDirectory(directory) : null;
+    const port = detectedPort || portHint || 8000;
     let setupCommand = '';
     if (directoryExists && fileExists(directory, 'requirements.txt')) {
         setupCommand = 'python3 -m pip install -r requirements.txt';
@@ -332,11 +374,12 @@ function detectPython(directory, variant, portHint, directoryExists) {
     const note = directoryExists
         ? `${labels[kind] || 'Python'} détecté${setupCommand ? ', avec des dépendances à installer' : ''}${devCommand !== prodCommand ? ', avec une commande de développement et une de production' : ''}.`
         : 'Dossier introuvable. Commandes Python proposées par défaut.';
-    return detectionResult('python', { setupCommand, buildCommand: '', startCommand, devCommand, prodCommand, port }, directoryExists, note);
+    return detectionResult('python', { setupCommand, buildCommand: '', startCommand, devCommand, prodCommand, port, portDetected: !!detectedPort }, directoryExists, note);
 }
 
 function detectPhp(directory, variant, portHint, directoryExists) {
-    const port = portHint || 8000;
+    const detectedPort = directoryExists ? detectPortFromDirectory(directory) : null;
+    const port = detectedPort || portHint || 8000;
     const composer = directoryExists && fileExists(directory, 'composer.json');
     const artisan = directoryExists && fileExists(directory, 'artisan');
     const publicIndex = directoryExists && fileExists(directory, path.join('public', 'index.php'));
@@ -356,18 +399,21 @@ function detectPhp(directory, variant, portHint, directoryExists) {
         setupCommand: composer ? 'composer install --no-interaction' : '',
         buildCommand: '',
         startCommand,
-        port
+        port,
+        portDetected: !!detectedPort
     }, directoryExists, note);
 }
 
 function detectHtml(directory, portHint, directoryExists) {
-    const port = portHint || 8080;
+    const detectedPort = directoryExists ? detectPortFromDirectory(directory) : null;
+    const port = detectedPort || portHint || 8080;
     const hasIndex = directoryExists && fileExists(directory, 'index.html');
     return detectionResult('html', {
         setupCommand: '',
         buildCommand: '',
         startCommand: `python3 -m http.server ${port}`,
-        port
+        port,
+        portDetected: !!detectedPort
     }, directoryExists, hasIndex
         ? 'index.html trouvé. Serveur statique proposé.'
         : 'Site statique. Le serveur Python sert le dossier du service.');
@@ -660,10 +706,11 @@ export function detectServiceCommands(projectName, options = {}) {
 
 async function listeningPortContext() {
     try {
-        const [byPid, children] = await Promise.all([
+        const [rawByPid, children] = await Promise.all([
             shell.getListeningPortsByPid(),
             shell.getProcessChildren()
         ]);
+        const byPid = shell.enrichListeningPorts(rawByPid, children);
         return { byPid, children };
     } catch {
         return { byPid: {}, children: {} };
@@ -673,7 +720,11 @@ async function listeningPortContext() {
 function portsForService(service, status, context) {
     const live = shell.portsForPid(status.pid, context.byPid, context.children);
     if (live.length) return live;
+    const fromDirectory = shell.portsForDirectory(service.directory, context.byPid, context.children);
+    if (fromDirectory.length) return fromDirectory;
     if (status.status !== 'online') return [];
+    const fromEnv = shell.portFromProcessTree(status.pid, context.children);
+    if (fromEnv) return [fromEnv];
     const fromCommand = shell.portsFromCommand(service.command);
     if (fromCommand.length) return fromCommand;
     const configured = Number(service.port);
