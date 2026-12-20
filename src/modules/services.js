@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { BASE_PATH, PROJECT_STRUCTURE } from '../config/constants.js';
 import projects from './projects.js';
+import portRanges from './portRanges.js';
 import shell from '../utils/shell.js';
 import logger from '../utils/logger.js';
 
@@ -122,15 +123,55 @@ function firstFile(directory, names) {
 }
 
 function detectionResult(runtime, fields, directoryExists, note) {
+    const prodCommand = fields.prodCommand || fields.startCommand || '';
+    const devCommand = fields.devCommand || '';
+    const hasStartModes = !!(devCommand && prodCommand && devCommand !== prodCommand);
     return {
         runtime,
         directoryExists,
         setupCommand: fields.setupCommand || '',
         buildCommand: fields.buildCommand || '',
-        startCommand: fields.startCommand || '',
+        startCommand: prodCommand || devCommand,
+        devCommand: hasStartModes ? devCommand : '',
+        prodCommand: hasStartModes ? prodCommand : (prodCommand || devCommand),
+        hasStartModes,
         port: fields.port,
         note
     };
+}
+
+function shellQuote(value) {
+    return `"${String(value).replace(/"/g, '\\"')}"`;
+}
+
+function applyPortToCommand(command, port) {
+    let next = String(command || '');
+    next = next.replace(/(--port(?:=|\s+))\d+/g, `$1${port}`);
+    next = next.replace(/(\s-p\s+)\d+/g, `$1${port}`);
+    next = next.replace(/(0\.0\.0\.0:)\d+/g, `$1${port}`);
+    next = next.replace(/(http\.server\s+)\d+/g, `$1${port}`);
+    next = next.replace(/(runserver\s+\S+:)\d+/g, `$1${port}`);
+    return next;
+}
+
+function commandForStart(service) {
+    if (service.startMode === 'dev' && service.devCommand) return service.devCommand;
+    if (service.startMode === 'prod' && service.prodCommand) return service.prodCommand;
+    return service.command;
+}
+
+function findWsgiTarget(directory) {
+    try {
+        const entries = fs.readdirSync(directory, { withFileTypes: true });
+        for (const entry of entries) {
+            if (entry.isDirectory() && fileExists(directory, path.join(entry.name, 'wsgi.py'))) {
+                return `${entry.name}.wsgi:application`;
+            }
+        }
+    } catch {
+        return '';
+    }
+    return '';
 }
 
 function detectNode(directory, variant, portHint, directoryExists) {
@@ -180,13 +221,28 @@ function detectNode(directory, variant, portHint, directoryExists) {
         startCommand = 'node index.js';
     }
 
+    let prodCommand = startCommand;
+    let devCommand = scripts.dev ? runScript(manager, 'dev') : '';
+    if (kind === 'next') {
+        prodCommand = scripts.start ? runScript(manager, 'start') : 'npx next start';
+        devCommand = scripts.dev ? runScript(manager, 'dev') : 'npx next dev --hostname 0.0.0.0';
+    } else if (kind === 'vite') {
+        prodCommand = scripts.preview ? runScript(manager, 'preview') : `npx vite preview --host 0.0.0.0 --port ${port}`;
+        devCommand = scripts.dev ? runScript(manager, 'dev') : `npx vite --host 0.0.0.0 --port ${port}`;
+    } else if (kind === 'express') {
+        prodCommand = scripts.start ? runScript(manager, 'start') : startCommand;
+        devCommand = scripts.dev ? runScript(manager, 'dev') : '';
+    } else if (scripts.start) {
+        prodCommand = runScript(manager, 'start');
+    }
+
     const labels = { next: 'Next.js', vite: 'Vite', express: 'Express', npm: 'application npm' };
     const note = directoryExists
         ? (hasPackage
-            ? `${labels[kind] || 'Node.js'} détecté${scripts.build ? ', avec un script de build' : ''}.`
+            ? `${labels[kind] || 'Node.js'} détecté${scripts.build ? ', avec un script de build' : ''}${devCommand && prodCommand && devCommand !== prodCommand ? ', avec une commande de développement et une de production' : ''}.`
             : 'Aucun package.json trouvé. Commande Node.js proposée par défaut.')
         : 'Dossier introuvable. Commandes Node.js proposées par défaut.';
-    return detectionResult('nodejs', { setupCommand, buildCommand, startCommand, port }, directoryExists, note);
+    return detectionResult('nodejs', { setupCommand, buildCommand, startCommand: prodCommand, prodCommand, devCommand, port }, directoryExists, note);
 }
 
 function detectPython(directory, variant, portHint, directoryExists) {
@@ -213,11 +269,26 @@ function detectPython(directory, variant, portHint, directoryExists) {
     else if (kind === 'fastapi') startCommand = `python3 -m uvicorn ${moduleName}:app --host 0.0.0.0 --port ${port}`;
     else if (kind === 'flask') startCommand = `python3 -m flask --app ${moduleName} run --host 0.0.0.0 --port ${port}`;
 
+    let devCommand = startCommand;
+    let prodCommand = startCommand;
+    if (kind === 'django') {
+        devCommand = `python3 manage.py runserver 0.0.0.0:${port}`;
+        const wsgi = directoryExists ? findWsgiTarget(directory) : '';
+        prodCommand = wsgi ? `python3 -m gunicorn ${wsgi} --bind 0.0.0.0:${port}` : devCommand;
+    } else if (kind === 'fastapi') {
+        devCommand = `python3 -m uvicorn ${moduleName}:app --host 0.0.0.0 --port ${port} --reload`;
+        prodCommand = `python3 -m uvicorn ${moduleName}:app --host 0.0.0.0 --port ${port}`;
+    } else if (kind === 'flask') {
+        devCommand = `python3 -m flask --app ${moduleName} run --host 0.0.0.0 --port ${port}`;
+        prodCommand = `python3 -m gunicorn ${moduleName}:app --bind 0.0.0.0:${port}`;
+    }
+    startCommand = prodCommand;
+
     const labels = { django: 'Django', fastapi: 'FastAPI', flask: 'Flask', script: 'script Python' };
     const note = directoryExists
-        ? `${labels[kind] || 'Python'} détecté${setupCommand ? ', avec des dépendances à installer' : ''}.`
+        ? `${labels[kind] || 'Python'} détecté${setupCommand ? ', avec des dépendances à installer' : ''}${devCommand !== prodCommand ? ', avec une commande de développement et une de production' : ''}.`
         : 'Dossier introuvable. Commandes Python proposées par défaut.';
-    return detectionResult('python', { setupCommand, buildCommand: '', startCommand, port }, directoryExists, note);
+    return detectionResult('python', { setupCommand, buildCommand: '', startCommand, devCommand, prodCommand, port }, directoryExists, note);
 }
 
 function detectPhp(directory, variant, portHint, directoryExists) {
@@ -235,7 +306,7 @@ function detectPhp(directory, variant, portHint, directoryExists) {
     if (kind === 'laravel') startCommand = `php artisan serve --host=0.0.0.0 --port=${port}`;
     const labels = { laravel: 'Laravel', symfony: 'Symfony', builtin: 'PHP' };
     const note = directoryExists
-        ? `${labels[kind] || 'PHP'} détecté${composer ? ', avec Composer' : ''}.`
+        ? `${labels[kind] || 'PHP'} détecté${composer ? ', avec Composer' : ''}. En production, PHP est en général servi par Nginx : une seule commande de démarrage est proposée.`
         : 'Dossier introuvable. Serveur PHP proposé par défaut.';
     return detectionResult('php', {
         setupCommand: composer ? 'composer install --no-interaction' : '',
@@ -265,7 +336,7 @@ function detectHtml(directory, portHint, directoryExists) {
  * @returns {object} - Service créé
  */
 export function addService(projectName, serviceConfig) {
-    const { name, directory, command, description, setupCommands, buildCommand, runtime, port } = serviceConfig;
+    const { name, directory, command, description, setupCommands, buildCommand, runtime, port, devCommand, prodCommand, startMode, forcePort } = serviceConfig;
 
     // Valider le nom du service
     if (!/^[a-zA-Z][a-zA-Z0-9_-]*$/.test(name)) {
@@ -275,6 +346,14 @@ export function addService(projectName, serviceConfig) {
     const selectedRuntime = runtime || 'nodejs';
     assertRuntime(selectedRuntime);
     const selectedPort = normalizePort(port);
+    const shouldForcePort = forcePort === true || forcePort === 'true';
+    if (selectedPort) portRanges.assertPortAllowed(projectName, selectedPort);
+    if (shouldForcePort && !selectedPort) {
+        throw new Error('Indiquez le port à forcer');
+    }
+    const mode = startMode === 'dev' ? 'dev' : 'prod';
+    const selectedDev = String(devCommand || '').trim();
+    const selectedProd = String(prodCommand || command || '').trim();
 
     // Charger la configuration du projet
     const projectConfig = projects.loadProjectConfig(projectName);
@@ -313,11 +392,15 @@ export function addService(projectName, serviceConfig) {
         runtime: selectedRuntime,
         setupCommands: commandList(setupCommands),
         buildCommands: commandList(buildCommand),
-        command: command || defaultCommand,
+        command: (mode === 'dev' && selectedDev) ? selectedDev : (selectedProd || command || defaultCommand),
         description: description || '',
         pm2Name: `${projectName}-${name}`,
-        createdAt: new Date().toISOString()
+        createdAt: new Date().toISOString(),
+        startMode: mode,
+        forcePort: shouldForcePort
     };
+    if (selectedDev) service.devCommand = selectedDev;
+    if (selectedProd) service.prodCommand = selectedProd;
     if (selectedPort) service.port = selectedPort;
 
     // Ajouter le service à la configuration
@@ -406,6 +489,34 @@ export function updateService(projectName, serviceName, updates) {
         if (selectedPort) service.port = selectedPort;
         else delete service.port;
     }
+
+    if (updates.forcePort !== undefined) {
+        service.forcePort = updates.forcePort === true || updates.forcePort === 'true';
+    }
+
+    if (service.port) {
+        portRanges.assertPortAllowed(projectName, service.port);
+    }
+    if (service.forcePort && !service.port) {
+        throw new Error('Indiquez le port à forcer');
+    }
+
+    if (updates.devCommand !== undefined) {
+        service.devCommand = String(updates.devCommand || '').trim();
+    }
+    if (updates.prodCommand !== undefined) {
+        service.prodCommand = String(updates.prodCommand || '').trim();
+    }
+    if (updates.startMode !== undefined) {
+        service.startMode = updates.startMode === 'dev' ? 'dev' : 'prod';
+    }
+    if (updates.startMode !== undefined || updates.devCommand !== undefined || updates.prodCommand !== undefined) {
+        if (service.startMode === 'dev' && service.devCommand) {
+            service.command = service.devCommand;
+        } else if (service.prodCommand) {
+            service.command = service.prodCommand;
+        }
+    }
     
     if (updates.description !== undefined) {
         service.description = updates.description;
@@ -422,6 +533,24 @@ export function updateService(projectName, serviceName, updates) {
     logger.success(`Service ${serviceName} mis à jour`);
 
     return service;
+}
+
+export async function setStartMode(projectName, serviceName, startMode) {
+    const mode = startMode === 'dev' ? 'dev' : 'prod';
+    const service = getService(projectName, serviceName);
+    if (!service) throw new Error(`Le service ${serviceName} n'existe pas dans ce projet`);
+    if (mode === 'dev' && !service.devCommand) {
+        throw new Error('Ce service n\'a pas de commande de développement');
+    }
+    if (mode === 'prod' && !service.prodCommand && !service.command) {
+        throw new Error('Ce service n\'a pas de commande de production');
+    }
+    const updated = updateService(projectName, serviceName, { startMode: mode });
+    const status = await getServiceStatus(projectName, serviceName);
+    if (status && (status.status === 'online' || status.status === 'errored')) {
+        await startService(projectName, serviceName);
+    }
+    return updated;
 }
 
 /**
@@ -565,7 +694,14 @@ export async function startService(projectName, serviceName, runSetup = true) {
         }
         
         // Créer un nouveau processus (ou recréer après suppression)
-        await shell.pm2Command(`start "${service.command}" --name "${pm2Name}" --cwd "${service.directory}"`);
+        const launchCommand = commandForStart(service);
+        const forcedPort = service.forcePort ? normalizePort(service.port) : null;
+        if (forcedPort) portRanges.assertPortAllowed(projectName, forcedPort);
+        const command = forcedPort ? applyPortToCommand(launchCommand, forcedPort) : launchCommand;
+        await shell.execCommand(
+            `pm2 start ${shellQuote(command)} --name ${shellQuote(pm2Name)} --cwd ${shellQuote(service.directory)}`,
+            forcedPort ? { env: { ...process.env, PORT: String(forcedPort) } } : {}
+        );
 
         // Sauvegarder la configuration PM2
         await shell.pm2Command('save');
@@ -620,6 +756,10 @@ export async function restartService(projectName, serviceName) {
     logger.info(`Redémarrage du service ${serviceName}...`);
 
     try {
+        if (service.forcePort) {
+            await startService(projectName, serviceName, false);
+            return;
+        }
         await shell.pm2Command(`restart ${pm2Name}`);
         await shell.pm2Command('save');
         logger.success(`Service ${serviceName} redémarré`);
@@ -684,7 +824,8 @@ export async function getAllServicesStatus(projectName) {
         result.push({
             ...service,
             ...status,
-            ports: portsForService(service, status, context)
+            ports: portsForService(service, status, context),
+            hasStartModes: !!(service.devCommand && service.prodCommand && service.devCommand !== service.prodCommand)
         });
     }
 
@@ -815,6 +956,7 @@ export default {
     addService,
     removeService,
     updateService,
+    setStartMode,
     getService,
     listServices,
     detectServiceCommands,

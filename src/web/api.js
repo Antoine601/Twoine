@@ -12,6 +12,7 @@ import logger from '../utils/logger.js';
 import users from '../modules/users.js';
 import fileManager from '../modules/fileManager.js';
 import databases from '../modules/databases.js';
+import portRanges from '../modules/portRanges.js';
 import aiModels from '../modules/aiModels.js';
 import apiKeys from '../modules/apiKeys.js';
 import nginx from '../modules/nginx.js';
@@ -261,7 +262,7 @@ router.get('/projects/:name/services', async (req, res) => {
  */
 router.post('/projects/:name/services', (req, res) => {
     try {
-        const { name, directory, command, description, setupCommands, buildCommand, runtime, port } = req.body;
+        const { name, directory, command, description, setupCommands, buildCommand, runtime, port, devCommand, prodCommand, startMode, forcePort } = req.body;
         if (!name) {
             return res.status(400).json({ success: false, error: 'Nom du service requis' });
         }
@@ -274,7 +275,11 @@ router.post('/projects/:name/services', (req, res) => {
             setupCommands: setupCommands || [],
             buildCommand: buildCommand || '',
             runtime: runtime || 'nodejs',
-            port
+            port,
+            devCommand,
+            prodCommand,
+            startMode,
+            forcePort
         });
 
         scriptsModule.generateScripts(req.params.name);
@@ -290,7 +295,7 @@ router.post('/projects/:name/services', (req, res) => {
  */
 router.put('/projects/:name/services/:serviceName', (req, res) => {
     try {
-        const { directory, command, description, setupCommands, buildCommand, runtime, port } = req.body;
+        const { directory, command, description, setupCommands, buildCommand, runtime, port, devCommand, prodCommand, startMode, forcePort } = req.body;
         const updated = services.updateService(req.params.name, req.params.serviceName, {
             directory,
             command,
@@ -298,7 +303,11 @@ router.put('/projects/:name/services/:serviceName', (req, res) => {
             setupCommands,
             buildCommand,
             runtime,
-            port
+            port,
+            devCommand,
+            prodCommand,
+            startMode,
+            forcePort
         });
 
         scriptsModule.generateScripts(req.params.name);
@@ -334,6 +343,20 @@ router.post('/projects/:name/services/detect', (req, res) => {
     try {
         const detected = services.detectServiceCommands(req.params.name, req.body || {});
         res.json({ success: true, data: detected });
+    } catch (error) {
+        logger.error(`API: ${error.message}`);
+        res.status(400).json({ success: false, error: error.message });
+    }
+});
+
+/**
+ * POST /api/projects/:name/services/:serviceName/start-mode
+ */
+router.post('/projects/:name/services/:serviceName/start-mode', async (req, res) => {
+    try {
+        const updated = await services.setStartMode(req.params.name, req.params.serviceName, req.body.startMode);
+        scriptsModule.generateScripts(req.params.name);
+        res.json({ success: true, data: updated });
     } catch (error) {
         logger.error(`API: ${error.message}`);
         res.status(400).json({ success: false, error: error.message });
@@ -533,17 +556,152 @@ router.get('/pm2/status', async (req, res) => {
             byPid = {};
             children = {};
         }
+        const owners = [];
+        for (const project of projects.loadProjects()) {
+            const config = projects.loadProjectConfig(project.name);
+            for (const service of config.services || []) {
+                owners.push({
+                    projectName: project.name,
+                    serviceName: service.name,
+                    pm2Name: service.pm2Name || `${project.name}-${service.name}`,
+                    configuredPort: service.port || null,
+                    forcePort: !!service.forcePort
+                });
+            }
+        }
+        const projectNames = projects.loadProjects().map(project => project.name).sort((a, b) => b.length - a.length);
+        const processPorts = portRanges.listProcessPorts();
         const data = (Array.isArray(processes) ? processes : []).map(proc => {
             let listenPorts = shell.portsForPid(proc.pid, byPid, children);
             if (!listenPorts.length && proc.pm2_env?.status === 'online') {
                 const args = Array.isArray(proc.pm2_env?.args) ? proc.pm2_env.args.join(' ') : '';
                 listenPorts = shell.portsFromCommand(`${proc.pm2_env?.pm_exec_path || ''} ${args}`);
             }
-            return { ...proc, listenPorts };
+            const owner = owners.find(item => item.pm2Name === proc.name);
+            let projectName = owner?.projectName || null;
+            let serviceName = owner?.serviceName || null;
+            if (!projectName) {
+                const matched = projectNames.find(name => proc.name === name || String(proc.name || '').startsWith(`${name}-`));
+                if (matched) {
+                    projectName = matched;
+                    serviceName = proc.name === matched ? null : String(proc.name).slice(matched.length + 1);
+                }
+            }
+            const definedPort = owner?.configuredPort || processPorts[proc.name] || null;
+            const status = proc.pm2_env?.status || 'unknown';
+            return {
+                ...proc,
+                listenPorts,
+                projectName,
+                serviceName,
+                definedPort,
+                forcePort: !!owner?.forcePort,
+                managedByTwoine: !!owner,
+                errored: status === 'errored',
+                exitCode: proc.pm2_env?.exit_code ?? null,
+                unstableRestarts: proc.pm2_env?.unstable_restarts || 0,
+                createdAt: proc.pm2_env?.created_at || null,
+                script: proc.pm2_env?.pm_exec_path || '',
+                args: Array.isArray(proc.pm2_env?.args) ? proc.pm2_env.args.join(' ') : (proc.pm2_env?.args || ''),
+                cwd: proc.pm2_env?.pm_cwd || ''
+            };
         });
         res.json({ success: true, data });
     } catch (error) {
         res.json({ success: true, data: [] });
+    }
+});
+
+/**
+ * PUT /api/pm2/processes/:name/port
+ */
+router.put('/pm2/processes/:name/port', async (req, res) => {
+    try {
+        const requestUser = getRequestUser(req);
+        if (!requestUser || requestUser.role !== 'admin') {
+            return res.status(403).json({ success: false, error: 'Réservé aux administrateurs' });
+        }
+        const processName = decodeURIComponent(req.params.name);
+        const port = req.body.port;
+        let matched = null;
+        for (const project of projects.loadProjects()) {
+            const config = projects.loadProjectConfig(project.name);
+            const service = (config.services || []).find(item => (item.pm2Name || `${project.name}-${item.name}`) === processName);
+            if (service) {
+                matched = { projectName: project.name, service };
+                break;
+            }
+        }
+        if (matched) {
+            services.updateService(matched.projectName, matched.service.name, { port, forcePort: true });
+            const status = await services.getServiceStatus(matched.projectName, matched.service.name);
+            if (status && (status.status === 'online' || status.status === 'errored')) {
+                await services.startService(matched.projectName, matched.service.name, false);
+            }
+            return res.json({ success: true, data: { processName, port: Number(port), restarted: status?.status === 'online' || status?.status === 'errored' } });
+        }
+        const saved = portRanges.setProcessPort(processName, port);
+        res.json({ success: true, data: { processName, port: saved, restarted: false } });
+    } catch (error) {
+        logger.error(`API: ${error.message}`);
+        res.status(400).json({ success: false, error: error.message });
+    }
+});
+
+/**
+ * GET /api/port-ranges
+ */
+router.get('/port-ranges', (req, res) => {
+    try {
+        const requestUser = getRequestUser(req);
+        if (!requestUser || requestUser.role !== 'admin') {
+            return res.status(403).json({ success: false, error: 'Réservé aux administrateurs' });
+        }
+        res.json({ success: true, data: portRanges.listPortRanges() });
+    } catch (error) {
+        logger.error(`API: ${error.message}`);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
+/**
+ * PUT /api/port-ranges/:projectName
+ */
+router.put('/port-ranges/:projectName', (req, res) => {
+    try {
+        const requestUser = getRequestUser(req);
+        if (!requestUser || requestUser.role !== 'admin') {
+            return res.status(403).json({ success: false, error: 'Réservé aux administrateurs' });
+        }
+        const ranges = portRanges.saveProjectRanges(req.params.projectName, req.body.ranges || []);
+        res.json({ success: true, data: ranges });
+    } catch (error) {
+        logger.error(`API: ${error.message}`);
+        res.status(400).json({ success: false, error: error.message });
+    }
+});
+
+/**
+ * PUT /api/port-ranges - Appliquer une plage à tous les projets
+ */
+router.put('/port-ranges', (req, res) => {
+    try {
+        const requestUser = getRequestUser(req);
+        if (!requestUser || requestUser.role !== 'admin') {
+            return res.status(403).json({ success: false, error: 'Réservé aux administrateurs' });
+        }
+        const { label, start, end } = req.body || {};
+        const saved = [];
+        for (const project of projects.loadProjects()) {
+            const current = portRanges.getProjectRanges(project.name);
+            const already = current.some(range => Number(range.start) === Number(start) && Number(range.end) === Number(end) && String(range.label || '') === String(label || ''));
+            const next = already ? current : [...current, { label, start, end }];
+            saved.push({ projectName: project.name, ranges: portRanges.saveProjectRanges(project.name, next) });
+        }
+        res.json({ success: true, data: saved });
+    } catch (error) {
+        logger.error(`API: ${error.message}`);
+        res.status(400).json({ success: false, error: error.message });
     }
 });
 
@@ -1040,7 +1198,7 @@ router.get('/projects/:name/files/info', async (req, res) => {
 router.get('/databases', async (req, res) => {
     try {
         const { projectName } = req.query;
-        const allDatabases = databases.getAllDatabases(projectName || null);
+        const allDatabases = await databases.listDatabasesWithDiscovery(projectName || null);
         res.json({ success: true, data: allDatabases });
     } catch (error) {
         logger.error(`API: ${error.message}`);
@@ -1053,7 +1211,11 @@ router.get('/databases', async (req, res) => {
  */
 router.get('/databases/:id', async (req, res) => {
     try {
-        const database = databases.getDatabaseById(req.params.id);
+        let database = databases.getDatabaseById(req.params.id);
+        if (!database && String(req.params.id).startsWith('scan_')) {
+            await databases.discoverServerDatabases();
+            database = databases.getDatabaseById(req.params.id);
+        }
         if (!database) {
             return res.status(404).json({ success: false, error: 'Base de données non trouvée' });
         }
@@ -1144,6 +1306,9 @@ router.post('/databases/postgresql', async (req, res) => {
 router.put('/databases/:id', async (req, res) => {
     try {
         const updates = req.body;
+        if (String(req.params.id).startsWith('scan_') && !databases.getDatabaseById(req.params.id)) {
+            await databases.discoverServerDatabases();
+        }
         const updated = databases.updateDatabase(req.params.id, updates);
         res.json({ success: true, data: updated });
     } catch (error) {
@@ -1175,6 +1340,9 @@ router.post('/databases/:id/assign', async (req, res) => {
             return res.status(400).json({ success: false, error: 'Nom du projet requis' });
         }
 
+        if (String(req.params.id).startsWith('scan_') && !databases.getDatabaseById(req.params.id)) {
+            await databases.discoverServerDatabases();
+        }
         const updated = databases.assignDatabaseToProject(req.params.id, projectName);
         res.json({ success: true, data: updated });
     } catch (error) {
