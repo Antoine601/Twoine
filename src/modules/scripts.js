@@ -48,15 +48,10 @@ fi
             script += `echo "Démarrage de ${service.name}..."\n`;
             script += `cd "${service.directory}"\n`;
             
-            // Avertissement si la commande semble être un build
-            if (service.command && (service.command.includes('build') || service.command.includes('tsc'))) {
-                script += `echo "⚠ ATTENTION: La commande '${service.command}' semble être un build"\n`;
-                script += `echo "⚠ PM2 va redémarrer en boucle car le build se termine"\n`;
-                script += `echo "⚠ Utilisez 'npm start' ou 'npx vite preview' pour un serveur"\n`;
-                script += `echo ""\n`;
-            }
-            
-            script += `pm2 start "${service.command}" --name "${pm2Name}" --cwd "${service.directory}" 2>/dev/null || pm2 restart "${pm2Name}"\n`;
+            const restartOption = /\b(build|preview|tsc|compile|test)\b/.test(service.command || '')
+                ? '--no-autorestart'
+                : '--stop-exit-codes 0';
+            script += `pm2 start "${service.command}" --name "${pm2Name}" --cwd "${service.directory}" ${restartOption} 2>/dev/null || pm2 restart "${pm2Name}"\n`;
             script += `echo "  ✔ ${service.name} démarré"\n`;
             script += `echo ""\n\n`;
         }
