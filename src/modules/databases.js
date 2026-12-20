@@ -16,6 +16,208 @@ import pg from 'pg';
 const { Pool } = pg;
 
 const DATABASES_CONFIG_FILE = path.join(TOOL_CONFIG_PATH, 'databases.json');
+const SYSTEM_DATABASES = new Set([
+    'information_schema', 'mysql', 'performance_schema', 'sys',
+    'postgres', 'template0', 'template1',
+    'admin', 'local', 'config'
+]);
+let discoveredCache = [];
+
+function scanId(type, name) {
+    return `scan_${type}_${Buffer.from(String(name), 'utf8').toString('base64url')}`;
+}
+
+function discoveredRecord(type, name, port) {
+    return {
+        id: scanId(type, name),
+        name,
+        type,
+        host: '127.0.0.1',
+        port,
+        username: '',
+        password: '',
+        projectName: null,
+        discovered: true,
+        managed: false
+    };
+}
+
+async function commandLines(command) {
+    try {
+        const { stdout } = await shell.execCommand(command, { timeout: 8000 });
+        return String(stdout || '').split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    } catch {
+        return [];
+    }
+}
+
+async function discoverMysqlNames() {
+    const commands = [
+        'mysql -N -e "SHOW DATABASES"',
+        'sudo -n mysql -N -e "SHOW DATABASES"'
+    ];
+    for (const command of commands) {
+        const names = await commandLines(command);
+        if (names.length) return names;
+    }
+    const saved = loadDatabases().mysql || [];
+    for (const db of saved) {
+        if (!db.username) continue;
+        try {
+            const connection = await mysql.createConnection({
+                host: db.host || '127.0.0.1',
+                port: Number(db.port) || 3306,
+                user: db.username,
+                password: db.password || ''
+            });
+            const [rows] = await connection.query('SHOW DATABASES');
+            await connection.end();
+            return rows.map(row => row.Database || row.database).filter(Boolean);
+        } catch {
+            // Essayer l'identifiant suivant
+        }
+    }
+    return [];
+}
+
+async function discoverPostgresNames() {
+    const commands = [
+        'sudo -n -u postgres psql -Atc "SELECT datname FROM pg_database WHERE datistemplate = false"',
+        'psql -Atc "SELECT datname FROM pg_database WHERE datistemplate = false"'
+    ];
+    for (const command of commands) {
+        const names = await commandLines(command);
+        if (names.length) return names;
+    }
+    const saved = loadDatabases().postgresql || [];
+    for (const db of saved) {
+        if (!db.username) continue;
+        const pool = new Pool({
+            host: db.host || '127.0.0.1',
+            port: Number(db.port) || 5432,
+            user: db.username,
+            password: db.password || '',
+            database: db.name || 'postgres',
+            connectionTimeoutMillis: 4000
+        });
+        try {
+            const result = await pool.query('SELECT datname FROM pg_database WHERE datistemplate = false');
+            return result.rows.map(row => row.datname).filter(Boolean);
+        } catch {
+            // Essayer l'identifiant suivant
+        } finally {
+            await pool.end().catch(() => {});
+        }
+    }
+    return [];
+}
+
+async function discoverMongoNames() {
+    const script = "db.adminCommand('listDatabases').databases.map(d => d.name).join('\\n')";
+    const commands = [
+        `mongosh --quiet --eval "${script}"`,
+        `mongo --quiet --eval "${script}"`
+    ];
+    for (const command of commands) {
+        const names = await commandLines(command);
+        if (names.length) return names;
+    }
+    const saved = loadDatabases().mongodb || [];
+    const targets = saved.length ? saved : [{ host: '127.0.0.1', port: 27017, username: '', password: '' }];
+    for (const db of targets) {
+        const auth = db.username
+            ? `${encodeURIComponent(db.username)}:${encodeURIComponent(db.password || '')}@`
+            : '';
+        const uri = `mongodb://${auth}${db.host || '127.0.0.1'}:${db.port || 27017}/${db.authDatabase || 'admin'}`;
+        const client = new MongoClient(uri, { serverSelectionTimeoutMS: 4000 });
+        try {
+            await client.connect();
+            const result = await client.db('admin').admin().listDatabases();
+            return (result.databases || []).map(item => item.name).filter(Boolean);
+        } catch {
+            // Essayer la connexion suivante
+        } finally {
+            await client.close().catch(() => {});
+        }
+    }
+    return [];
+}
+
+export async function discoverServerDatabases() {
+    const [mysqlNames, postgresNames, mongoNames] = await Promise.all([
+        discoverMysqlNames(),
+        discoverPostgresNames(),
+        discoverMongoNames()
+    ]);
+    const discovered = [
+        ...mysqlNames.filter(name => !SYSTEM_DATABASES.has(name)).map(name => discoveredRecord('mysql', name, 3306)),
+        ...postgresNames.filter(name => !SYSTEM_DATABASES.has(name)).map(name => discoveredRecord('postgresql', name, 5432)),
+        ...mongoNames.filter(name => !SYSTEM_DATABASES.has(name)).map(name => discoveredRecord('mongodb', name, 27017))
+    ];
+    discoveredCache = discovered;
+    return discovered;
+}
+
+export async function listDatabasesWithDiscovery(projectName = null) {
+    const saved = getAllDatabases(null).map(db => ({ ...db, managed: true }));
+    let discovered = [];
+    try {
+        discovered = await discoverServerDatabases();
+    } catch (error) {
+        logger.warn(`Détection des bases impossible: ${error.message}`);
+    }
+    const merged = saved.map(db => ({
+        ...db,
+        discovered: discovered.some(item => item.type === db.type && item.name === db.name)
+    }));
+    for (const item of discovered) {
+        if (!merged.some(db => db.type === item.type && db.name === item.name)) {
+            merged.push(item);
+        }
+    }
+    if (projectName) {
+        return merged.filter(db => db.projectName === projectName);
+    }
+    return merged;
+}
+
+function findDiscovered(id) {
+    return discoveredCache.find(db => db.id === id) || null;
+}
+
+export function importDiscoveredDatabase(id, updates = {}) {
+    const discovered = findDiscovered(id);
+    if (!discovered) {
+        throw new Error('Base détectée introuvable. Rechargez la liste des bases.');
+    }
+    const existing = getAllDatabases().find(db => db.type === discovered.type && db.name === discovered.name);
+    if (existing) {
+        return updateDatabase(existing.id, updates);
+    }
+    const databases = loadDatabases();
+    const prefix = discovered.type === 'mysql' ? 'mysql' : discovered.type === 'mongodb' ? 'mongo' : 'postgres';
+    const record = {
+        id: `${prefix}_${Date.now()}`,
+        name: discovered.name,
+        host: updates.host || discovered.host,
+        port: updates.port || discovered.port,
+        username: updates.username || '',
+        password: updates.password || '',
+        projectName: updates.projectName || null,
+        createdAt: new Date().toISOString()
+    };
+    if (discovered.type === 'mongodb') {
+        record.authDatabase = updates.authDatabase || 'admin';
+        databases.mongodb.push(record);
+    } else if (discovered.type === 'postgresql') {
+        databases.postgresql.push(record);
+    } else {
+        databases.mysql.push(record);
+    }
+    saveDatabases(databases);
+    logger.success(`Base détectée ${discovered.name} enregistrée`);
+    return { ...record, type: discovered.type, managed: true, discovered: true };
+}
 
 /**
  * Initialise le fichier de configuration des bases de données
@@ -320,11 +522,16 @@ export function getDatabaseById(id) {
     const databases = loadDatabases();
     
     if (id.startsWith('mysql_')) {
-        return databases.mysql.find(db => db.id === id) || null;
+        const found = databases.mysql.find(db => db.id === id);
+        return found ? { ...found, type: 'mysql' } : null;
     } else if (id.startsWith('mongo_')) {
-        return databases.mongodb.find(db => db.id === id) || null;
+        const found = databases.mongodb.find(db => db.id === id);
+        return found ? { ...found, type: 'mongodb' } : null;
     } else if (id.startsWith('postgres_')) {
-        return databases.postgresql.find(db => db.id === id) || null;
+        const found = databases.postgresql.find(db => db.id === id);
+        return found ? { ...found, type: 'postgresql' } : null;
+    } else if (id.startsWith('scan_')) {
+        return findDiscovered(id);
     }
     
     return null;
@@ -337,6 +544,9 @@ export function getDatabaseById(id) {
  * @returns {object}
  */
 export function updateDatabase(id, updates) {
+    if (String(id).startsWith('scan_')) {
+        return importDiscoveredDatabase(id, updates);
+    }
     const databases = loadDatabases();
     let updated = null;
 
@@ -388,6 +598,9 @@ export function updateDatabase(id, updates) {
  * @returns {Promise<void>}
  */
 export async function deleteDatabase(id) {
+    if (String(id).startsWith('scan_')) {
+        throw new Error('Cette base a été détectée sur le serveur. Enregistrez-la dans Twoine avant de la retirer de la liste.');
+    }
     const databases = loadDatabases();
 
     if (id.startsWith('mysql_')) {
@@ -1040,6 +1253,9 @@ export default {
     assignDatabaseToProject,
     unassignDatabaseFromProject,
     getDatabasesForUser,
+    discoverServerDatabases,
+    listDatabasesWithDiscovery,
+    importDiscoveredDatabase,
     getConnectionString,
     testMySQLConnection,
     testMongoConnection,
