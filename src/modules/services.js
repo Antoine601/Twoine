@@ -77,10 +77,63 @@ function fileExists(directory, name) {
 }
 
 function packageManager(directory) {
-    if (fileExists(directory, 'pnpm-lock.yaml')) return 'pnpm';
-    if (fileExists(directory, 'yarn.lock')) return 'yarn';
-    if (fileExists(directory, 'bun.lock') || fileExists(directory, 'bun.lockb')) return 'bun';
+    if (fileExists(directory, 'pnpm-lock.yaml') && shell.commandExists('pnpm')) return 'pnpm';
+    if (fileExists(directory, 'yarn.lock') && shell.commandExists('yarn')) return 'yarn';
+    if ((fileExists(directory, 'bun.lock') || fileExists(directory, 'bun.lockb')) && shell.commandExists('bun')) return 'bun';
     return 'npm';
+}
+
+function prepareServiceCommand(command, directory) {
+    let next = String(command || '').trim();
+    next = next.replace(/\s+--prefix(?:=|\s+)(?:"([^"]+)"|'([^']+)'|(\S+))/g, (match, quoted, single, plain) => {
+        const prefix = String(quoted || single || plain || '').replace(/\/+$/, '');
+        if (!prefix || prefix === '.' || prefix === './') return '';
+        const nested = path.resolve(directory, prefix);
+        if (fs.existsSync(path.join(directory, 'package.json')) && !fs.existsSync(path.join(nested, 'package.json'))) {
+            return '';
+        }
+        return match;
+    });
+
+    const missing = (tool) => new RegExp(`\\b${tool}\\b`).test(next) && !shell.commandExists(tool);
+    if (missing('pnpm') || missing('bun')) {
+        next = next.replace(/\b(?:pnpm|bun) run\b/g, 'npm run');
+        next = next.replace(/\b(?:pnpm|bun) install\b/g, 'npm install');
+        next = next.replace(/\b(?:pnpm|bun) start\b/g, 'npm start');
+        next = next.replace(/\b(?:pnpm|bun)\b/g, 'npm');
+    }
+    if (missing('yarn')) {
+        next = next.replace(/\byarn install\b/g, 'npm install');
+        next = next.replace(/\byarn start\b/g, 'npm start');
+        next = next.replace(/\byarn run\b/g, 'npm run');
+        next = next.replace(/\byarn\b/g, 'npm run');
+    }
+    return next.replace(/\s{2,}/g, ' ').trim();
+}
+
+async function ensureExecutableBins(directory) {
+    if (process.platform === 'win32') return;
+    const bin = path.join(directory, 'node_modules', '.bin');
+    if (!fs.existsSync(bin)) return;
+    try {
+        await shell.execCommand(`chmod -R a+rx ${shellQuote(bin)}`);
+    } catch (error) {
+        logger.warn(`Droits des binaires non corrigés dans ${bin}: ${error.message}`);
+    }
+}
+
+async function runPreparedCommands(directory, commands) {
+    await ensureExecutableBins(directory);
+    for (const cmd of commands) {
+        const prepared = prepareServiceCommand(cmd, directory);
+        logger.info(`  → ${prepared}`);
+        try {
+            await shell.execCommand(prepared, { cwd: directory, maxBuffer: 20 * 1024 * 1024 });
+            logger.success(`  ✓ ${prepared}`);
+        } catch (error) {
+            throw new Error(`Erreur lors de l'exécution de "${prepared}": ${error.message}`);
+        }
+    }
 }
 
 function installCommand(manager) {
@@ -737,28 +790,25 @@ function portsForService(service, status, context) {
  * @param {object} service - Service
  * @returns {Promise<void>}
  */
+function buildCommandList(service) {
+    const stored = commandList(service.buildCommands);
+    return stored.length ? stored : commandList(service.buildCommand);
+}
+
 async function runSetupCommands(service) {
-    const buildCommands = commandList(service.buildCommands);
-    const setupCommands = [
-        ...commandList(service.setupCommands),
-        ...(buildCommands.length ? buildCommands : commandList(service.buildCommand))
-    ];
-    
-    if (setupCommands.length === 0) {
-        return;
-    }
-
+    const setupCommands = commandList(service.setupCommands);
+    if (setupCommands.length === 0) return;
     logger.info(`Exécution des commandes de setup pour ${service.name}...`);
+    await runPreparedCommands(service.directory, setupCommands);
+}
 
-    for (const cmd of setupCommands) {
-        logger.info(`  → ${cmd}`);
-        try {
-            await shell.execCommand(cmd, { cwd: service.directory });
-            logger.success(`  ✓ ${cmd}`);
-        } catch (error) {
-            throw new Error(`Erreur lors de l'exécution de "${cmd}": ${error.message}`);
-        }
+async function runBuildCommands(service) {
+    const commands = buildCommandList(service);
+    if (commands.length === 0) {
+        throw new Error('Aucune commande de build pour ce service');
     }
+    logger.info(`Build de ${service.name}...`);
+    await runPreparedCommands(service.directory, commands);
 }
 
 /**
@@ -783,6 +833,9 @@ export async function startService(projectName, serviceName, runSetup = true) {
     // Exécuter les commandes de setup si demandé
     if (runSetup) {
         await runSetupCommands(service);
+        if (buildCommandList(service).length) {
+            await runBuildCommands(service);
+        }
     }
 
     logger.info(`Démarrage du service ${serviceName}...`);
@@ -800,7 +853,12 @@ export async function startService(projectName, serviceName, runSetup = true) {
         }
         
         // Créer un nouveau processus (ou recréer après suppression)
-        const launchCommand = commandForStart(service);
+        const launchCommand = prepareServiceCommand(commandForStart(service), service.directory);
+        if (launchCommand && launchCommand !== commandForStart(service)) {
+            const stored = service.startMode === 'dev' ? { devCommand: launchCommand } : { prodCommand: launchCommand };
+            updateService(projectName, serviceName, { ...stored, command: launchCommand });
+        }
+        await ensureExecutableBins(service.directory);
         const forcedPort = service.forcePort ? normalizePort(service.port) : null;
         if (forcedPort) portRanges.assertPortAllowed(projectName, forcedPort);
         const command = forcedPort ? applyPortToCommand(launchCommand, forcedPort) : launchCommand;
@@ -984,6 +1042,18 @@ export async function resetServiceLogs(projectName, serviceName) {
  * @param {string} serviceName - Nom du service
  * @returns {Promise<void>}
  */
+export async function runBuildOnly(projectName, serviceName) {
+    const service = getService(projectName, serviceName);
+    if (!service) {
+        throw new Error(`Le service ${serviceName} n'existe pas`);
+    }
+    if (!fs.existsSync(service.directory)) {
+        throw new Error(`Le dossier du service n'existe pas: ${service.directory}`);
+    }
+    await runBuildCommands(service);
+    logger.success(`Build du service ${serviceName} terminé`);
+}
+
 export async function runSetupOnly(projectName, serviceName) {
     const service = getService(projectName, serviceName);
     
@@ -1070,6 +1140,7 @@ export default {
     getServiceLogs,
     resetServiceLogs,
     runSetupOnly,
+    runBuildOnly,
     startAllServices,
     stopAllServices
 };

@@ -581,6 +581,19 @@ router.post('/projects/:name/services/:serviceName/reset-logs', async (req, res)
 });
 
 /**
+ * POST /api/projects/:name/services/:serviceName/build - Lancer uniquement le build
+ */
+router.post('/projects/:name/services/:serviceName/build', async (req, res) => {
+    try {
+        await services.runBuildOnly(req.params.name, req.params.serviceName);
+        res.json({ success: true, message: 'Build terminé' });
+    } catch (error) {
+        logger.error(`API: ${error.message}`);
+        res.status(400).json({ success: false, error: error.message });
+    }
+});
+
+/**
  * POST /api/projects/:name/services/:serviceName/setup - Lancer uniquement le setup
  */
 router.post('/projects/:name/services/:serviceName/setup', async (req, res) => {
