@@ -6742,6 +6742,7 @@
                 maintenanceMessage: 'Ce site est temporairement indisponible.',
                 targetHost: 'localhost',
                 targetProtocol: 'http',
+                pathRoutes: [],
                 proxyHeaders: { host: true, xRealIp: true, xForwardedFor: true, xForwardedProto: true, xForwardedHost: true },
                 websocket: true,
                 proxyReadTimeout: 60,
@@ -6788,6 +6789,13 @@
                 maintenanceMessage: config.maintenanceMessage || 'Ce site est temporairement indisponible.',
                 targetHost: config.targetHost || 'localhost',
                 targetProtocol: config.targetProtocol || 'http',
+                pathRoutes: Array.isArray(config.pathRoutes) ? config.pathRoutes.map(route => ({
+                    path: route.path || '',
+                    targetHost: route.targetHost || '',
+                    port: route.port || '',
+                    targetProtocol: route.targetProtocol || 'http',
+                    stripPrefix: route.stripPrefix !== false
+                })) : [],
                 proxyHeaders: config.proxyHeaders || created.proxyHeaders,
                 websocket: config.websocket !== false,
                 proxyReadTimeout: config.proxyReadTimeout || 60,
@@ -6807,7 +6815,10 @@
         function nginxPayload(form) {
             return {
                 ...form,
-                secondaryDomains: String(form.secondaryDomains || '').split(/[,\s]+/).map(item => item.trim()).filter(Boolean)
+                secondaryDomains: String(form.secondaryDomains || '').split(/[,\s]+/).map(item => item.trim()).filter(Boolean),
+                pathRoutes: form.hostingType === 'proxy'
+                    ? (form.pathRoutes || []).filter(route => String(route.path || '').trim() || String(route.targetHost || '').trim() || String(route.port || '').trim())
+                    : []
             };
         }
 
@@ -7113,8 +7124,8 @@
                             <div className="space-y-4">
                                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
                                     <div>
-                                        <label className="block text-sm font-medium text-gray-700 mb-2">Hôte</label>
-                                        <input type="text" value={form.targetHost} onChange={(e) => patch({ targetHost: e.target.value })} placeholder="localhost" className={inputClass} />
+                                        <label className="block text-sm font-medium text-gray-700 mb-2">Hôte principal</label>
+                                        <input type="text" value={form.targetHost} onChange={(e) => patch({ targetHost: e.target.value })} placeholder="192.168.1.155" className={inputClass} />
                                     </div>
                                     <div>
                                         <label className="block text-sm font-medium text-gray-700 mb-2">Port *</label>
@@ -7146,6 +7157,35 @@
                                     <input type="checkbox" checked={form.websocket !== false} onChange={(e) => patch({ websocket: e.target.checked })} className="w-4 h-4 text-primary-600 border-gray-300 rounded" />
                                     Support WebSocket
                                 </label>
+                                <div className="space-y-3 pt-2">
+                                    <div className="flex items-center justify-between gap-3">
+                                        <div>
+                                            <p className="text-sm font-medium text-gray-800">Chemins</p>
+                                            <p className="text-xs text-gray-500">Le domaine va vers l'hôte principal. Un chemin peut viser une autre machine.</p>
+                                        </div>
+                                        <button type="button" onClick={() => patch({ pathRoutes: [...(form.pathRoutes || []), { path: '', targetHost: '', port: '', targetProtocol: 'http', stripPrefix: true }] })} className="px-3 py-1.5 rounded-lg bg-primary-50 hover:bg-primary-100 text-primary-700 text-xs font-medium">Ajouter un chemin</button>
+                                    </div>
+                                    {(form.pathRoutes || []).map((route, index) => (
+                                        <div key={index} className="border border-gray-200 rounded-lg p-3 space-y-2">
+                                            <div className="grid grid-cols-1 sm:grid-cols-4 gap-2">
+                                                <input type="text" value={route.path} onChange={(e) => patch({ pathRoutes: form.pathRoutes.map((item, itemIndex) => itemIndex === index ? { ...item, path: e.target.value } : item) })} placeholder="/atmos" className={inputClass} />
+                                                <input type="text" value={route.targetHost} onChange={(e) => patch({ pathRoutes: form.pathRoutes.map((item, itemIndex) => itemIndex === index ? { ...item, targetHost: e.target.value } : item) })} placeholder="192.168.1.50" className={inputClass} />
+                                                <input type="number" min="1" max="65535" value={route.port} onChange={(e) => patch({ pathRoutes: form.pathRoutes.map((item, itemIndex) => itemIndex === index ? { ...item, port: e.target.value } : item) })} placeholder="4120" className={inputClass} />
+                                                <select value={route.targetProtocol || 'http'} onChange={(e) => patch({ pathRoutes: form.pathRoutes.map((item, itemIndex) => itemIndex === index ? { ...item, targetProtocol: e.target.value } : item) })} className={inputClass}>
+                                                    <option value="http">HTTP</option>
+                                                    <option value="https">HTTPS</option>
+                                                </select>
+                                            </div>
+                                            <div className="flex items-center justify-between gap-3">
+                                                <label className="flex items-center gap-2 text-xs text-gray-600">
+                                                    <input type="checkbox" checked={route.stripPrefix !== false} onChange={(e) => patch({ pathRoutes: form.pathRoutes.map((item, itemIndex) => itemIndex === index ? { ...item, stripPrefix: e.target.checked } : item) })} className="w-4 h-4 text-primary-600 border-gray-300 rounded" />
+                                                    Retirer le préfixe avant d'envoyer au backend
+                                                </label>
+                                                <button type="button" onClick={() => patch({ pathRoutes: form.pathRoutes.filter((_, itemIndex) => itemIndex !== index) })} className="text-xs text-red-700 hover:text-red-800">Retirer</button>
+                                            </div>
+                                        </div>
+                                    ))}
+                                </div>
                                 <div>
                                     <label className="block text-sm font-medium text-gray-700 mb-2">Délai de lecture du backend (secondes)</label>
                                     <input type="number" min="1" max="3600" value={form.proxyReadTimeout} onChange={(e) => patch({ proxyReadTimeout: e.target.value })} className={inputClass} />
@@ -7705,7 +7745,7 @@
                                             <div className="flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4 text-sm text-gray-600">
                                                 <div className="flex items-center gap-2">
                                                     <Icon name="arrow-right" size={14} />
-                                                    <span>{config.hostingType === 'static' ? (config.root || 'Site statique') : `${config.targetHost || 'localhost'}:${config.port}`}</span>
+                                                    <span>{config.hostingType === 'static' ? (config.root || 'Site statique') : `${config.targetHost || 'localhost'}:${config.port}${(config.pathRoutes || []).length ? ` · ${(config.pathRoutes || []).map(route => `${route.path} → ${route.targetHost}:${route.port}`).join(' · ')}` : ''}`}</span>
                                                 </div>
                                                 {config.linkedProject && (
                                                     <div className="flex items-center gap-2">

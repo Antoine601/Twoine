@@ -289,6 +289,13 @@ function buildPersistedConfig(base, normalized, extra = {}) {
         maintenanceMessage: normalized.maintenanceMessage,
         targetHost: normalized.targetHost,
         targetProtocol: normalized.targetProtocol,
+        pathRoutes: (normalized.pathRoutes || []).map(route => ({
+            path: route.path,
+            targetHost: route.targetHost,
+            port: route.port,
+            targetProtocol: route.targetProtocol,
+            stripPrefix: route.stripPrefix
+        })),
         proxyHeaders: normalized.proxyHeaders,
         websocket: normalized.websocket,
         proxyReadTimeout: normalized.proxyReadTimeout,
