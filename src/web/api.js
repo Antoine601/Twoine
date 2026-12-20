@@ -350,6 +350,24 @@ router.post('/projects/:name/services/detect', (req, res) => {
 });
 
 /**
+ * POST /api/projects/:name/services/:serviceName/force-port
+ */
+router.post('/projects/:name/services/:serviceName/force-port', async (req, res) => {
+    try {
+        const updated = await services.setForcePort(
+            req.params.name,
+            req.params.serviceName,
+            req.body.forcePort,
+            req.body.port
+        );
+        res.json({ success: true, data: updated });
+    } catch (error) {
+        logger.error(`API: ${error.message}`);
+        res.status(400).json({ success: false, error: error.message });
+    }
+});
+
+/**
  * POST /api/projects/:name/services/:serviceName/start-mode
  */
 router.post('/projects/:name/services/:serviceName/start-mode', async (req, res) => {
@@ -632,15 +650,12 @@ router.put('/pm2/processes/:name/port', async (req, res) => {
                 break;
             }
         }
+        const auto = req.body.auto === true || req.body.auto === 'true' || port === null || port === '';
         if (matched) {
-            services.updateService(matched.projectName, matched.service.name, { port, forcePort: true });
-            const status = await services.getServiceStatus(matched.projectName, matched.service.name);
-            if (status && (status.status === 'online' || status.status === 'errored')) {
-                await services.startService(matched.projectName, matched.service.name, false);
-            }
-            return res.json({ success: true, data: { processName, port: Number(port), restarted: status?.status === 'online' || status?.status === 'errored' } });
+            await services.setForcePort(matched.projectName, matched.service.name, !auto, auto ? matched.service.port : port);
+            return res.json({ success: true, data: { processName, port: auto ? null : Number(port), forcePort: !auto } });
         }
-        const saved = portRanges.setProcessPort(processName, port);
+        const saved = portRanges.setProcessPort(processName, auto ? null : port);
         res.json({ success: true, data: { processName, port: saved, restarted: false } });
     } catch (error) {
         logger.error(`API: ${error.message}`);

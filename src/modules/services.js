@@ -160,6 +160,44 @@ function commandForStart(service) {
     return service.command;
 }
 
+function serviceHasStartModes(service) {
+    return !!(service?.devCommand && service?.prodCommand && service.devCommand !== service.prodCommand);
+}
+
+function ensureStartModes(projectName, service) {
+    if (serviceHasStartModes(service) || !service?.directory) return service;
+    try {
+        const detected = detectServiceCommands(projectName, {
+            runtime: service.runtime || 'nodejs',
+            directory: service.directory,
+            port: service.port,
+            variant: 'auto'
+        });
+        if (!detected.hasStartModes) return service;
+
+        const projectConfig = projects.loadProjectConfig(projectName);
+        const stored = (projectConfig.services || []).find(item => item.name === service.name);
+        if (!stored) return service;
+
+        stored.devCommand = detected.devCommand;
+        if (stored.command && stored.command === detected.devCommand) {
+            stored.startMode = 'dev';
+            stored.prodCommand = detected.prodCommand;
+        } else {
+            stored.startMode = stored.startMode === 'dev' ? 'dev' : 'prod';
+            stored.prodCommand = stored.command && stored.command !== detected.devCommand
+                ? stored.command
+                : detected.prodCommand;
+        }
+        if (!serviceHasStartModes(stored)) return service;
+        projects.saveProjectConfig(projectName, projectConfig);
+        return { ...service, ...stored };
+    } catch (error) {
+        logger.warn(`Modes de démarrage non détectés pour ${service.name}: ${error.message}`);
+        return service;
+    }
+}
+
 function findWsgiTarget(directory) {
     try {
         const entries = fs.readdirSync(directory, { withFileTypes: true });
@@ -537,7 +575,7 @@ export function updateService(projectName, serviceName, updates) {
 
 export async function setStartMode(projectName, serviceName, startMode) {
     const mode = startMode === 'dev' ? 'dev' : 'prod';
-    const service = getService(projectName, serviceName);
+    const service = ensureStartModes(projectName, getService(projectName, serviceName));
     if (!service) throw new Error(`Le service ${serviceName} n'existe pas dans ce projet`);
     if (mode === 'dev' && !service.devCommand) {
         throw new Error('Ce service n\'a pas de commande de développement');
@@ -549,6 +587,17 @@ export async function setStartMode(projectName, serviceName, startMode) {
     const status = await getServiceStatus(projectName, serviceName);
     if (status && (status.status === 'online' || status.status === 'errored')) {
         await startService(projectName, serviceName);
+    }
+    return updated;
+}
+
+export async function setForcePort(projectName, serviceName, forcePort, port) {
+    const updates = { forcePort: forcePort === true || forcePort === 'true' };
+    if (port !== undefined && port !== null && port !== '') updates.port = port;
+    const updated = updateService(projectName, serviceName, updates);
+    const status = await getServiceStatus(projectName, serviceName);
+    if (status && (status.status === 'online' || status.status === 'errored')) {
+        await startService(projectName, serviceName, false);
     }
     return updated;
 }
@@ -751,18 +800,10 @@ export async function restartService(projectName, serviceName) {
         throw new Error(`Le service ${serviceName} n'existe pas`);
     }
 
-    const pm2Name = service.pm2Name || `${projectName}-${serviceName}`;
-
     logger.info(`Redémarrage du service ${serviceName}...`);
 
     try {
-        if (service.forcePort) {
-            await startService(projectName, serviceName, false);
-            return;
-        }
-        await shell.pm2Command(`restart ${pm2Name}`);
-        await shell.pm2Command('save');
-        logger.success(`Service ${serviceName} redémarré`);
+        await startService(projectName, serviceName, false);
     } catch (error) {
         throw new Error(`Erreur lors du redémarrage: ${error.message}`);
     }
@@ -819,13 +860,14 @@ export async function getAllServicesStatus(projectName) {
     const result = [];
     const context = await listeningPortContext();
 
-    for (const service of services) {
+    for (const rawService of services) {
+        const service = ensureStartModes(projectName, rawService);
         const status = await getServiceStatus(projectName, service.name);
         result.push({
             ...service,
             ...status,
             ports: portsForService(service, status, context),
-            hasStartModes: !!(service.devCommand && service.prodCommand && service.devCommand !== service.prodCommand)
+            hasStartModes: serviceHasStartModes(service)
         });
     }
 
@@ -957,6 +999,7 @@ export default {
     removeService,
     updateService,
     setStartMode,
+    setForcePort,
     getService,
     listServices,
     detectServiceCommands,
