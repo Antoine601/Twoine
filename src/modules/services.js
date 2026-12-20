@@ -160,6 +160,12 @@ function commandForStart(service) {
     return service.command;
 }
 
+export function pm2StartOptions(command) {
+    const text = String(command || '');
+    const finishes = /\b(build|preview|tsc|compile|test)\b/.test(text);
+    return finishes ? '--no-autorestart' : '--stop-exit-codes 0';
+}
+
 function serviceHasStartModes(service) {
     return !!(service?.devCommand && service?.prodCommand && service.devCommand !== service.prodCommand);
 }
@@ -748,7 +754,7 @@ export async function startService(projectName, serviceName, runSetup = true) {
         if (forcedPort) portRanges.assertPortAllowed(projectName, forcedPort);
         const command = forcedPort ? applyPortToCommand(launchCommand, forcedPort) : launchCommand;
         await shell.execCommand(
-            `pm2 start ${shellQuote(command)} --name ${shellQuote(pm2Name)} --cwd ${shellQuote(service.directory)}`,
+            `pm2 start ${shellQuote(command)} --name ${shellQuote(pm2Name)} --cwd ${shellQuote(service.directory)} ${pm2StartOptions(command)}`,
             forcedPort ? { env: { ...process.env, PORT: String(forcedPort) } } : {}
         );
 
@@ -842,6 +848,7 @@ export async function getServiceStatus(projectName, serviceName) {
         name: serviceName,
         pm2Name,
         status: pm2Status.pm2_env?.status || 'unknown',
+        exitCode: pm2Status.pm2_env?.exit_code ?? null,
         pid: pm2Status.pid || null,
         uptime: pm2Status.pm2_env?.pm_uptime || null,
         restarts: pm2Status.pm2_env?.restart_time || 0,
@@ -1004,6 +1011,7 @@ export default {
     listServices,
     detectServiceCommands,
     startService,
+    pm2StartOptions,
     stopService,
     restartService,
     getServiceStatus,
