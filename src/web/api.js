@@ -112,6 +112,7 @@ function nginxOptionsFromBody(body = {}, existing = {}) {
         maintenanceMessage: value('maintenanceMessage', existing.maintenanceMessage),
         targetHost: value('targetHost', existing.targetHost || 'localhost'),
         targetProtocol: value('targetProtocol', existing.targetProtocol || 'http'),
+        pathRoutes: value('pathRoutes', existing.pathRoutes || []),
         proxyHeaders: value('proxyHeaders', existing.proxyHeaders),
         websocket: value('websocket', existing.websocket),
         proxyReadTimeout: value('proxyReadTimeout', existing.proxyReadTimeout),
@@ -189,7 +190,8 @@ router.get('/search', async (req, res) => {
             let configs = nginx.listNginxConfigs();
             if (!isAdmin) configs = configs.filter(config => userCanAccessProject(requestUser, config.linkedProject));
             for (const config of configs) {
-                if (searchMatches(query, config.domain, config.description, config.linkedProject, config.linkedService, config.port)) {
+                const routeText = (config.pathRoutes || []).map(route => `${route.path} ${route.targetHost} ${route.port}`).join(' ');
+                if (searchMatches(query, config.domain, config.description, config.linkedProject, config.linkedService, config.port, config.targetHost, routeText)) {
                     results.push({ type: 'nginx', label: config.domain || config.id, detail: config.linkedProject || 'Config Nginx', page: 'nginx' });
                 }
             }

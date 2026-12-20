@@ -6,6 +6,7 @@
 const DOMAIN_RE = /^(?:\*\.)?(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)*[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$/;
 const HOST_RE = /^[a-zA-Z0-9.:_-]+$/;
 const PATH_RE = /^\/(?:[A-Za-z0-9._-]+\/)*[A-Za-z0-9._-]+$/;
+const URL_PATH_RE = /^\/[A-Za-z0-9._~-]+(?:\/[A-Za-z0-9._~-]+)*$/;
 const INDEX_RE = /^[A-Za-z0-9._-]+(?:\s+[A-Za-z0-9._-]+)*$/;
 const SIZE_RE = /^\d{1,5}[kKmMgG]?$/;
 const MAX_BODY_BYTES = 5 * 1024 * 1024 * 1024;
@@ -235,6 +236,7 @@ export function normalizeSiteOptions(domain, port, options = {}) {
     let targetHost = (options.targetHost || 'localhost').trim();
     if (!HOST_RE.test(targetHost)) throw new Error('Hôte du backend invalide');
     const targetProtocol = options.targetProtocol === 'https' ? 'https' : 'http';
+    const pathRoutes = normalizePathRoutes(options.pathRoutes, hostingType);
 
     let sslCertPath = '';
     let sslKeyPath = '';
@@ -351,6 +353,7 @@ export function normalizeSiteOptions(domain, port, options = {}) {
         maintenanceMessage,
         targetHost,
         targetProtocol,
+        pathRoutes,
         proxyHeaders,
         websocket: asBool(options.websocket, true),
         proxyReadTimeout: parseTimeout(options.proxyReadTimeout, 60),
@@ -372,6 +375,52 @@ export function normalizeSiteOptions(domain, port, options = {}) {
         normalized.proxyPass = buildProxyPass(targetProtocol, targetHost, portNumber);
     }
     return normalized;
+}
+
+function normalizePathRoutes(rawRoutes, hostingType) {
+    if (rawRoutes === undefined || rawRoutes === null || rawRoutes === '') return [];
+    if (!Array.isArray(rawRoutes)) throw new Error('Les chemins de redirection doivent être une liste');
+    if (hostingType !== 'proxy' && rawRoutes.length) {
+        throw new Error('Les chemins de redirection s\'appliquent à une application backend');
+    }
+    if (rawRoutes.length > 40) throw new Error('Trop de chemins de redirection');
+
+    const routes = [];
+    const seen = new Set();
+    for (const raw of rawRoutes) {
+        if (!raw || typeof raw !== 'object') throw new Error('Chemin de redirection invalide');
+        let routePath = String(raw.path || '').trim();
+        if (!routePath) throw new Error('Indiquez le chemin, par exemple /atmos');
+        if (!routePath.startsWith('/')) routePath = `/${routePath}`;
+        routePath = routePath.replace(/\/+$/, '');
+        if (routePath === '' || routePath === '/') {
+            throw new Error('Le chemin / correspond déjà à la destination principale');
+        }
+        if (!URL_PATH_RE.test(routePath) || routePath.includes('..')) {
+            throw new Error(`Chemin de redirection invalide : ${routePath}`);
+        }
+        if (routePath === '/__twoine_maintenance.html' || routePath.startsWith('/error-pages')) {
+            throw new Error(`Chemin réservé : ${routePath}`);
+        }
+        if (seen.has(routePath)) throw new Error(`Chemin déjà utilisé : ${routePath}`);
+        seen.add(routePath);
+
+        const host = String(raw.targetHost || '').trim();
+        if (!host || !HOST_RE.test(host)) throw new Error(`Hôte invalide pour ${routePath}`);
+        const port = parsePort(raw.port, `Port de ${routePath}`);
+        const protocol = raw.targetProtocol === 'https' ? 'https' : 'http';
+        const stripPrefix = asBool(raw.stripPrefix, true);
+        const upstream = buildProxyPass(protocol, host, port);
+        routes.push({
+            path: routePath,
+            targetHost: host,
+            port,
+            targetProtocol: protocol,
+            stripPrefix,
+            proxyPass: stripPrefix ? `${upstream}/` : upstream
+        });
+    }
+    return routes.sort((left, right) => right.path.length - left.path.length);
 }
 
 export function buildProxyPass(targetProtocol, targetHost, port) {
@@ -474,7 +523,19 @@ ${joinBlock([...limit, ...assetHeaders])}
     } else {
         const proxy = proxyDirectives(options);
         const assetExtra = options.expires && options.expires !== 'off' ? [`expires ${options.expires};`] : [];
-        locations = `
+        const pathLocations = (options.pathRoutes || []).map(route => {
+            const routeProxy = proxyDirectives({ ...options, proxyPass: route.proxyPass });
+            const block = joinBlock([...limit, ...headers, ...routeProxy, ...banner]);
+            return `
+    location = ${route.path} {
+${route.stripPrefix ? joinBlock([`return 301 ${route.path}/;`]) : block}
+    }
+
+    location ^~ ${route.path}/ {
+${block}
+    }`;
+        }).join('');
+        locations = `${pathLocations}
     location / {
 ${joinBlock([...limit, ...headers, ...proxy, ...banner])}
     }${assetExtra.length ? `
