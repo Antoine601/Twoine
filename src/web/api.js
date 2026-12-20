@@ -138,6 +138,136 @@ function nginxOptionsFromBody(body = {}, existing = {}) {
 // PROJETS
 // ============================================
 
+function searchMatches(query, ...values) {
+    return values.some(value => String(value || '').toLowerCase().includes(query));
+}
+
+/**
+ * GET /api/search - Recherche globale
+ */
+router.get('/search', async (req, res) => {
+    try {
+        const requestUser = getRequestUser(req);
+        if (!requestUser) {
+            return res.status(401).json({ success: false, error: 'Utilisateur requis' });
+        }
+        const query = String(req.query.q || '').trim().toLowerCase();
+        const scope = String(req.query.scope || 'all');
+        if (query.length < 1) {
+            return res.json({ success: true, data: [] });
+        }
+
+        const isAdmin = requestUser.role === 'admin';
+        const results = [];
+        const wants = (name) => scope === 'all' || scope === name;
+        const canSeeProject = (projectName) => isAdmin || userCanAccessProject(requestUser, projectName);
+
+        if (wants('projects') || wants('services')) {
+            for (const project of projects.loadProjects()) {
+                if (!canSeeProject(project.name)) continue;
+                if (wants('projects') && searchMatches(query, project.name, project.description)) {
+                    results.push({ type: 'project', label: project.name, detail: project.description || 'Projet', page: 'project-detail', param: project.name });
+                }
+                if (wants('services')) {
+                    const config = projects.loadProjectConfig(project.name);
+                    for (const service of config.services || []) {
+                        if (searchMatches(query, service.name, service.command, service.directory, service.port, project.name)) {
+                            results.push({
+                                type: 'service',
+                                label: service.name,
+                                detail: `${project.name}${service.port ? ` · port ${service.port}` : ''}`,
+                                page: 'project-detail',
+                                param: project.name
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        if (wants('nginx')) {
+            let configs = nginx.listNginxConfigs();
+            if (!isAdmin) configs = configs.filter(config => userCanAccessProject(requestUser, config.linkedProject));
+            for (const config of configs) {
+                if (searchMatches(query, config.domain, config.description, config.linkedProject, config.linkedService, config.port)) {
+                    results.push({ type: 'nginx', label: config.domain || config.id, detail: config.linkedProject || 'Config Nginx', page: 'nginx' });
+                }
+            }
+        }
+
+        if (wants('ssl')) {
+            let certificates = ssl.getAllCertificates();
+            if (!isAdmin) certificates = certificates.filter(cert => userCanAccessProject(requestUser, cert.linkedProject));
+            for (const cert of certificates) {
+                if (searchMatches(query, cert.domain, cert.name, cert.linkedProject, ...(cert.domains || []))) {
+                    results.push({ type: 'ssl', label: cert.domain || cert.name || cert.id, detail: cert.linkedProject || 'Certificat SSL', page: 'ssl' });
+                }
+            }
+        }
+
+        if (wants('databases')) {
+            const list = await databases.listDatabasesWithDiscovery(null);
+            for (const database of list) {
+                const projectName = database.projectName || database.linkedProject;
+                if (!isAdmin && !userCanAccessProject(requestUser, projectName)) continue;
+                if (searchMatches(query, database.name, database.type, projectName, database.username)) {
+                    results.push({ type: 'database', label: database.name, detail: `${database.type || 'base'}${projectName ? ` · ${projectName}` : ''}`, page: 'databases' });
+                }
+            }
+        }
+
+        if (wants('api-keys')) {
+            let keys = apiKeys.getAllApiKeys(null);
+            if (!isAdmin) keys = keys.filter(key => userCanAccessProject(requestUser, key.projectName || key.linkedProject));
+            for (const key of keys) {
+                if (searchMatches(query, key.name, key.projectName, key.linkedProject, key.description)) {
+                    results.push({ type: 'api-key', label: key.name || key.id, detail: key.projectName || key.linkedProject || 'Clé API', page: 'api-keys' });
+                }
+            }
+        }
+
+        if (isAdmin && wants('users')) {
+            for (const user of users.listUsers()) {
+                if (searchMatches(query, user.username, user.email, user.role, ...(user.projects || []))) {
+                    results.push({ type: 'user', label: user.username, detail: user.role || 'Utilisateur', page: 'users' });
+                }
+            }
+        }
+
+        if (isAdmin && wants('ai-models')) {
+            try {
+                const models = await aiModels.listInstalledModels();
+                for (const model of models) {
+                    if (searchMatches(query, model.name, model.id)) {
+                        results.push({ type: 'ai-model', label: model.name, detail: model.size || 'Modèle IA', page: 'ai-models' });
+                    }
+                }
+            } catch {
+                // Ollama indisponible.
+            }
+        }
+
+        if (isAdmin && wants('pm2')) {
+            try {
+                const { stdout } = await shell.execCommand('pm2 jlist');
+                const processes = JSON.parse(stdout || '[]');
+                for (const proc of Array.isArray(processes) ? processes : []) {
+                    if (searchMatches(query, proc.name, proc.pm2_env?.status, proc.pm2_env?.pm_cwd)) {
+                        results.push({ type: 'pm2', label: proc.name, detail: proc.pm2_env?.status || 'PM2', page: 'pm2' });
+                    }
+                }
+            } catch {
+                // PM2 indisponible.
+            }
+        }
+
+        res.json({ success: true, data: results.slice(0, 30) });
+    } catch (error) {
+        logger.error(`API: ${error.message}`);
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+
 /**
  * GET /api/projects - Liste tous les projets avec statut
  */
@@ -566,10 +696,12 @@ router.get('/pm2/status', async (req, res) => {
         let byPid = {};
         let children = {};
         try {
-            [byPid, children] = await Promise.all([
+            const [rawByPid, processChildren] = await Promise.all([
                 shell.getListeningPortsByPid(),
                 shell.getProcessChildren()
             ]);
+            children = processChildren;
+            byPid = shell.enrichListeningPorts(rawByPid, children);
         } catch {
             byPid = {};
             children = {};
@@ -591,6 +723,13 @@ router.get('/pm2/status', async (req, res) => {
         const processPorts = portRanges.listProcessPorts();
         const data = (Array.isArray(processes) ? processes : []).map(proc => {
             let listenPorts = shell.portsForPid(proc.pid, byPid, children);
+            if (!listenPorts.length && proc.pm2_env?.pm_cwd) {
+                listenPorts = shell.portsForDirectory(proc.pm2_env.pm_cwd, byPid, children);
+            }
+            if (!listenPorts.length && proc.pm2_env?.status === 'online') {
+                const envPort = shell.portFromProcessTree(proc.pid, children);
+                if (envPort) listenPorts = [envPort];
+            }
             if (!listenPorts.length && proc.pm2_env?.status === 'online') {
                 const args = Array.isArray(proc.pm2_env?.args) ? proc.pm2_env.args.join(' ') : '';
                 listenPorts = shell.portsFromCommand(`${proc.pm2_env?.pm_exec_path || ''} ${args}`);

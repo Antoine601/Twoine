@@ -2920,6 +2920,27 @@
             }
 
             useEffect(() => {
+                let cancelled = false;
+                async function detectEditPort() {
+                    if (!form.directory && !service.directory) return;
+                    try {
+                        const result = await api.post(`/api/projects/${projectName}/services/detect`, {
+                            runtime: form.runtime || service.runtime || 'nodejs',
+                            variant: 'auto',
+                            directory: form.directory || service.directory,
+                            port: form.port
+                        });
+                        if (cancelled || !result.success || !result.data?.portDetected || !result.data?.port) return;
+                        setForm(current => ({ ...current, port: String(result.data.port) }));
+                    } catch {
+                        // Le port déjà enregistré reste affiché.
+                    }
+                }
+                detectEditPort();
+                return () => { cancelled = true; };
+            }, [projectName, service.name]);
+
+            useEffect(() => {
                 async function loadNginxConfigs() {
                     try {
                         const result = await api.get('/api/nginx/configs');
@@ -10539,6 +10560,8 @@
             const [loading, setLoading] = useState(true);
             const [saving, setSaving] = useState('');
             const [shared, setShared] = useState({ label: 'Backend', start: '3001', end: '3099' });
+            const [query, setQuery] = useState('');
+            const [openProject, setOpenProject] = useState('');
 
             const load = useCallback(async () => {
                 const result = await api.get('/api/port-ranges');
@@ -10610,53 +10633,79 @@
                 setSaving('');
             }
 
+            const visibleProjects = projects.filter(project => {
+                const text = query.trim().toLowerCase();
+                if (!text) return true;
+                const ranges = (project.ranges || []).map(range => `${range.label} ${range.start} ${range.end}`).join(' ');
+                return `${project.projectName} ${ranges}`.toLowerCase().includes(text);
+            });
+
             return (
                 <div className="fade-in">
-                    <div className="mb-6">
+                    <div className="mb-5">
                         <h1 className="text-xl sm:text-2xl font-bold text-gray-900">Plages de ports</h1>
-                        <p className="text-sm text-gray-600 mt-1">Définissez les ports autorisés pour chaque projet. Un port forcé doit appartenir à l'une de ces plages.</p>
+                        <p className="text-sm text-gray-600 mt-1">Un projet sans plage accepte tous les ports. Ouvrez une ligne pour modifier ses plages.</p>
                     </div>
 
-                    <div className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm mb-6">
-                        <h2 className="font-semibold text-gray-900 mb-3">Ajouter une plage à tous les projets</h2>
-                        <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                            <input value={shared.label} onChange={e => setShared({ ...shared, label: e.target.value })} placeholder="Backend, Frontend..." className="px-3 py-2 border border-gray-300 rounded-lg text-sm" />
+                    <div className="bg-white border border-gray-200 rounded-xl px-4 py-3 shadow-sm mb-4 flex flex-col lg:flex-row lg:items-center gap-3">
+                        <div className="text-sm font-medium text-gray-800 lg:w-48">Même plage partout</div>
+                        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 flex-1">
+                            <input value={shared.label} onChange={e => setShared({ ...shared, label: e.target.value })} placeholder="Libellé" className="px-3 py-2 border border-gray-300 rounded-lg text-sm" />
                             <input type="number" value={shared.start} onChange={e => setShared({ ...shared, start: e.target.value })} placeholder="Début" className="px-3 py-2 border border-gray-300 rounded-lg text-sm" />
                             <input type="number" value={shared.end} onChange={e => setShared({ ...shared, end: e.target.value })} placeholder="Fin" className="px-3 py-2 border border-gray-300 rounded-lg text-sm" />
-                            <button onClick={applyShared} disabled={saving === 'shared'} className="px-4 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-sm font-medium disabled:opacity-50">Appliquer</button>
+                            <button onClick={applyShared} disabled={saving === 'shared'} className="px-3 py-2 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-sm font-medium disabled:opacity-50">Appliquer</button>
                         </div>
                     </div>
 
+                    <div className="mb-3">
+                        <input value={query} onChange={e => setQuery(e.target.value)} placeholder="Filtrer un projet ou une plage" className="w-full px-3 py-2 bg-white border border-gray-300 rounded-lg text-sm" />
+                    </div>
+
                     {loading ? (
-                        <div className="flex items-center justify-center h-64"><Icon name="loader-2" size={32} className="animate-spin text-gray-400" /></div>
+                        <div className="flex items-center justify-center h-40"><Icon name="loader-2" size={28} className="animate-spin text-gray-400" /></div>
                     ) : (
-                        <div className="space-y-4">
-                            {projects.map(project => (
-                                <div key={project.projectName} className="bg-white border border-gray-200 rounded-xl p-4 sm:p-5 shadow-sm">
-                                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 mb-4">
-                                        <h2 className="font-semibold text-gray-900">{project.projectName}</h2>
-                                        <div className="flex flex-wrap gap-2">
-                                            <button onClick={() => addThousandWindows(project.projectName)} className="px-3 py-1.5 rounded-lg bg-gray-50 hover:bg-gray-100 text-gray-700 text-xs font-medium border border-gray-200">Fenêtres 10-20 de chaque millier</button>
-                                            <button onClick={() => addRange(project.projectName)} className="px-3 py-1.5 rounded-lg bg-primary-50 hover:bg-primary-100 text-primary-700 text-xs font-medium">Ajouter une plage</button>
-                                            <button onClick={() => saveProject(project.projectName)} disabled={saving === project.projectName} className="px-3 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-xs font-medium disabled:opacity-50">Enregistrer</button>
-                                        </div>
-                                    </div>
-                                    {project.ranges.length === 0 ? (
-                                        <p className="text-sm text-gray-500">Aucune plage. Tous les ports restent autorisés.</p>
-                                    ) : (
-                                        <div className="space-y-2">
-                                            {project.ranges.map((range, index) => (
-                                                <div key={range.id || index} className="grid grid-cols-1 sm:grid-cols-4 gap-2">
-                                                    <input value={range.label} onChange={e => updateRange(project.projectName, index, 'label', e.target.value)} placeholder="Libellé" className="px-3 py-2 border border-gray-300 rounded-lg text-sm" />
-                                                    <input type="number" value={range.start} onChange={e => updateRange(project.projectName, index, 'start', e.target.value)} placeholder="Début" className="px-3 py-2 border border-gray-300 rounded-lg text-sm" />
-                                                    <input type="number" value={range.end} onChange={e => updateRange(project.projectName, index, 'end', e.target.value)} placeholder="Fin" className="px-3 py-2 border border-gray-300 rounded-lg text-sm" />
-                                                    <button onClick={() => removeRange(project.projectName, index)} className="px-3 py-2 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-sm">Retirer</button>
+                        <div className="bg-white border border-gray-200 rounded-xl shadow-sm overflow-hidden">
+                            {visibleProjects.length === 0 ? (
+                                <p className="px-4 py-6 text-sm text-gray-500">Aucun projet ne correspond.</p>
+                            ) : visibleProjects.map(project => {
+                                const open = openProject === project.projectName;
+                                const summary = project.ranges.length
+                                    ? project.ranges.map(range => `${range.label || 'Plage'} ${range.start}–${range.end}`).join(' · ')
+                                    : 'Tous les ports';
+                                return (
+                                    <div key={project.projectName} className="border-b border-gray-100 last:border-b-0">
+                                        <button type="button" onClick={() => setOpenProject(open ? '' : project.projectName)} className="w-full px-4 py-3 flex items-center gap-3 text-left hover:bg-gray-50">
+                                            <Icon name={open ? 'chevron-down' : 'chevron-right'} size={16} className="text-gray-400 shrink-0" />
+                                            <span className="font-medium text-gray-900 w-40 shrink-0 truncate">{project.projectName}</span>
+                                            <span className="text-xs text-gray-500 truncate flex-1">{summary}</span>
+                                            <span className="text-xs text-gray-400 shrink-0">{project.ranges.length} plage{project.ranges.length > 1 ? 's' : ''}</span>
+                                        </button>
+                                        {open && (
+                                            <div className="px-4 pb-4">
+                                                <div className="flex flex-wrap gap-2 mb-3">
+                                                    <button onClick={() => addThousandWindows(project.projectName)} className="px-3 py-1.5 rounded-lg bg-gray-50 hover:bg-gray-100 text-gray-700 text-xs font-medium border border-gray-200">Fenêtres 10-20</button>
+                                                    <button onClick={() => addRange(project.projectName)} className="px-3 py-1.5 rounded-lg bg-primary-50 hover:bg-primary-100 text-primary-700 text-xs font-medium">Ajouter</button>
+                                                    <button onClick={() => saveProject(project.projectName)} disabled={saving === project.projectName} className="px-3 py-1.5 rounded-lg bg-primary-600 hover:bg-primary-700 text-white text-xs font-medium disabled:opacity-50">Enregistrer</button>
                                                 </div>
-                                            ))}
-                                        </div>
-                                    )}
-                                </div>
-                            ))}
+                                                {project.ranges.length === 0 ? (
+                                                    <p className="text-sm text-gray-500">Aucune plage. Tous les ports restent autorisés.</p>
+                                                ) : (
+                                                    <div className="space-y-2">
+                                                        {project.ranges.map((range, index) => (
+                                                            <div key={range.id || index} className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                                                                <input value={range.label} onChange={e => updateRange(project.projectName, index, 'label', e.target.value)} placeholder="Libellé" className="px-3 py-1.5 border border-gray-300 rounded-lg text-sm" />
+                                                                <input type="number" value={range.start} onChange={e => updateRange(project.projectName, index, 'start', e.target.value)} placeholder="Début" className="px-3 py-1.5 border border-gray-300 rounded-lg text-sm" />
+                                                                <input type="number" value={range.end} onChange={e => updateRange(project.projectName, index, 'end', e.target.value)} placeholder="Fin" className="px-3 py-1.5 border border-gray-300 rounded-lg text-sm" />
+                                                                <button onClick={() => removeRange(project.projectName, index)} className="px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-sm">Retirer</button>
+                                                            </div>
+                                                        ))}
+                                                    </div>
+                                                )}
+                                            </div>
+                                        )}
+                                    </div>
+                                );
+                            })}
                         </div>
                     )}
                 </div>
@@ -10887,6 +10936,100 @@
             return { page, param };
         }
 
+        function GlobalSearch({ currentUser, onNavigate }) {
+            const [scope, setScope] = useState('all');
+            const [query, setQuery] = useState('');
+            const [results, setResults] = useState([]);
+            const [open, setOpen] = useState(false);
+            const isAdmin = currentUser?.role === 'admin';
+            const scopes = [
+                { id: 'all', label: 'Tout' },
+                { id: 'projects', label: 'Projet' },
+                { id: 'services', label: 'Service' },
+                { id: 'nginx', label: 'Config Nginx' },
+                { id: 'ssl', label: 'SSL' },
+                { id: 'databases', label: 'Base de données' },
+                { id: 'api-keys', label: 'Clé API' },
+                ...(isAdmin ? [
+                    { id: 'users', label: 'Utilisateur' },
+                    { id: 'pm2', label: 'PM2' },
+                    { id: 'ai-models', label: 'Modèle IA' }
+                ] : [])
+            ];
+            const typeLabels = {
+                project: 'Projet',
+                service: 'Service',
+                nginx: 'Nginx',
+                ssl: 'SSL',
+                database: 'Base',
+                'api-key': 'Clé API',
+                user: 'Utilisateur',
+                pm2: 'PM2',
+                'ai-model': 'Modèle IA'
+            };
+
+            useEffect(() => {
+                const text = query.trim();
+                if (text.length < 1) {
+                    setResults([]);
+                    return;
+                }
+                const timer = setTimeout(async () => {
+                    try {
+                        const result = await api.get(`/api/search?q=${encodeURIComponent(text)}&scope=${encodeURIComponent(scope)}`);
+                        if (result.success) {
+                            setResults(result.data || []);
+                            setOpen(true);
+                        }
+                    } catch {
+                        setResults([]);
+                    }
+                }, 220);
+                return () => clearTimeout(timer);
+            }, [query, scope]);
+
+            function choose(item) {
+                setOpen(false);
+                setQuery('');
+                onNavigate(item.page, item.param || null);
+            }
+
+            return (
+                <div className="sticky top-14 lg:top-0 z-20 bg-gray-50/95 backdrop-blur border-b border-gray-200">
+                    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-2.5">
+                        <div className="relative flex gap-2">
+                            <select value={scope} onChange={e => setScope(e.target.value)} className="w-36 sm:w-44 shrink-0 px-2.5 py-2 bg-white border border-gray-300 rounded-lg text-sm text-gray-800">
+                                {scopes.map(item => <option key={item.id} value={item.id}>{item.label}</option>)}
+                            </select>
+                            <div className="relative flex-1">
+                                <Icon name="search" size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
+                                <input
+                                    value={query}
+                                    onChange={e => setQuery(e.target.value)}
+                                    onFocus={() => { if (results.length) setOpen(true); }}
+                                    placeholder="Rechercher"
+                                    className="w-full pl-9 pr-3 py-2 bg-white border border-gray-300 rounded-lg text-sm text-gray-900 focus:outline-none focus:border-primary-500 focus:ring-2 focus:ring-primary-500/20"
+                                />
+                            </div>
+                            {open && query.trim() && (
+                                <div className="absolute left-0 right-0 top-full mt-1 bg-white border border-gray-200 rounded-xl shadow-lg max-h-80 overflow-y-auto z-30">
+                                    {results.length === 0 ? (
+                                        <p className="px-4 py-3 text-sm text-gray-500">Aucun résultat</p>
+                                    ) : results.map((item, index) => (
+                                        <button key={`${item.type}-${item.label}-${index}`} type="button" onClick={() => choose(item)} className="w-full px-4 py-2.5 flex items-center gap-3 text-left hover:bg-gray-50">
+                                            <span className="text-[11px] font-medium text-primary-700 bg-primary-50 px-2 py-0.5 rounded-full shrink-0">{typeLabels[item.type] || item.type}</span>
+                                            <span className="text-sm text-gray-900 truncate">{item.label}</span>
+                                            <span className="text-xs text-gray-500 truncate ml-auto">{item.detail}</span>
+                                        </button>
+                                    ))}
+                                </div>
+                            )}
+                        </div>
+                    </div>
+                </div>
+            );
+        }
+
         function App() {
             // Charger l'utilisateur depuis localStorage au démarrage
             const [currentUser, setCurrentUser] = useState(() => {
@@ -11098,6 +11241,7 @@
                     />
                     <main ref={mainRef} onScroll={rememberMainScroll} className="app-main flex-1 overflow-y-auto flex flex-col">
                         <MobileHeader onMenuClick={() => setSidebarOpen(true)} currentUser={currentUser} />
+                        <GlobalSearch currentUser={currentUser} onNavigate={navigate} />
                         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-4 sm:py-6 lg:py-8 w-full">
                             {renderPage()}
                         </div>
