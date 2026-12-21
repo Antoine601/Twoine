@@ -50,7 +50,7 @@ fi
             
             const restartOption = /\b(build|preview|tsc|compile|test)\b/.test(service.command || '')
                 ? '--no-autorestart'
-                : '--stop-exit-codes 0';
+                : '--stop-exit-codes 0 --min-uptime 10000 --max-restarts 8 --exp-backoff-restart-delay 200';
             script += `pm2 start "${service.command}" --name "${pm2Name}" --cwd "${service.directory}" ${restartOption} 2>/dev/null || pm2 restart "${pm2Name}"\n`;
             script += `echo "  ✔ ${service.name} démarré"\n`;
             script += `echo ""\n\n`;
