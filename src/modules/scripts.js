@@ -6,6 +6,7 @@ import fs from 'fs';
 import path from 'path';
 import { BASE_PATH, PROJECT_STRUCTURE, SCRIPTS } from '../config/constants.js';
 import projects from './projects.js';
+import services from './services.js';
 import logger from '../utils/logger.js';
 
 /**
@@ -48,10 +49,8 @@ fi
             script += `echo "Démarrage de ${service.name}..."\n`;
             script += `cd "${service.directory}"\n`;
             
-            const restartOption = /\b(build|preview|tsc|compile|test)\b/.test(service.command || '')
-                ? '--no-autorestart'
-                : '--stop-exit-codes 0 --min-uptime 10000 --max-restarts 8 --exp-backoff-restart-delay 200';
-            script += `pm2 start "${service.command}" --name "${pm2Name}" --cwd "${service.directory}" ${restartOption} 2>/dev/null || pm2 restart "${pm2Name}"\n`;
+            const ecosystemFile = path.join(BASE_PATH, projectName, PROJECT_STRUCTURE.scripts, `${String(service.name || '').replace(/[^A-Za-z0-9._-]/g, '_')}.ecosystem.json`);
+            script += `pm2 start "${ecosystemFile}" 2>/dev/null || pm2 restart "${pm2Name}"\n`;
             script += `echo "  ✔ ${service.name} démarré"\n`;
             script += `echo ""\n\n`;
         }
@@ -351,6 +350,10 @@ export function generateScripts(projectName) {
     // S'assurer que le dossier scripts existe
     if (!fs.existsSync(scriptsPath)) {
         fs.mkdirSync(scriptsPath, { recursive: true });
+    }
+
+    for (const service of services) {
+        services.writeServiceEcosystem(projectName, service);
     }
 
     // Générer start.sh
