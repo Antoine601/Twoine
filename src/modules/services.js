@@ -334,8 +334,35 @@ export function pm2StartOptions(command) {
     const text = String(command || '');
     const finishes = /\b(build|preview|tsc|compile|test)\b/.test(text);
     if (finishes) return '--no-autorestart';
-    // npm peut mettre plus d'une seconde avant de planter : sans min-uptime, PM2 relance sans fin.
-    return '--stop-exit-codes 0 --min-uptime 10000 --max-restarts 8 --exp-backoff-restart-delay 200';
+    return '--stop-exit-codes 0 --max-restarts 8 --exp-backoff-restart-delay 200';
+}
+
+export function writeServiceEcosystem(projectName, service, options = {}) {
+    const command = String(options.command || service.command || '').trim();
+    const pm2Name = options.pm2Name || service.pm2Name || `${projectName}-${service.name}`;
+    const finishes = /\b(build|preview|tsc|compile|test)\b/.test(command);
+    const app = {
+        name: pm2Name,
+        script: '/bin/bash',
+        args: ['-c', command],
+        interpreter: 'none',
+        cwd: service.directory,
+        autorestart: !finishes
+    };
+    if (!finishes) {
+        // min_uptime n'existe pas en ligne de commande PM2, seulement dans un fichier ecosystem.
+        app.stop_exit_codes = [0];
+        app.min_uptime = 10000;
+        app.max_restarts = 8;
+        app.exp_backoff_restart_delay = 200;
+    }
+    if (options.port) app.env = { PORT: String(options.port) };
+
+    const dir = path.join(BASE_PATH, projectName, PROJECT_STRUCTURE.scripts);
+    fs.mkdirSync(dir, { recursive: true });
+    const file = path.join(dir, `${safeLogName(service.name)}.ecosystem.json`);
+    fs.writeFileSync(file, JSON.stringify({ apps: [app] }, null, 2));
+    return file;
 }
 
 export function isCrashLoop(pm2Status) {
@@ -949,8 +976,13 @@ export async function startService(projectName, serviceName, runSetup = true) {
         const forcedPort = service.forcePort ? normalizePort(service.port) : null;
         if (forcedPort) portRanges.assertPortAllowed(projectName, forcedPort);
         const command = forcedPort ? applyPortToCommand(launchCommand, forcedPort) : launchCommand;
+        const ecosystemFile = writeServiceEcosystem(projectName, service, {
+            command,
+            pm2Name,
+            port: forcedPort
+        });
         await shell.execCommand(
-            `pm2 start ${shellQuote(command)} --name ${shellQuote(pm2Name)} --cwd ${shellQuote(service.directory)} ${pm2StartOptions(command)}`,
+            `pm2 start ${shellQuote(ecosystemFile)}`,
             forcedPort ? { env: { ...process.env, PORT: String(forcedPort) } } : {}
         );
 
@@ -1257,6 +1289,7 @@ export default {
     detectServiceCommands,
     startService,
     pm2StartOptions,
+    writeServiceEcosystem,
     isCrashLoop,
     stopService,
     restartService,
