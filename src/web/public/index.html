@@ -1956,6 +1956,11 @@
                                                                     <span className={svc.startMode !== 'dev' ? 'font-semibold text-emerald-700' : ''}>Prod</span>
                                                                 </span>
                                                             )}
+                                                            {svc.publication?.domain && (
+                                                                <span className="text-xs px-2 py-0.5 rounded-full font-medium bg-indigo-50 text-indigo-700 border border-indigo-200" title={svc.publication.summary}>
+                                                                    Publié · {svc.publication.domain}
+                                                                </span>
+                                                            )}
                                                             {svc.runtime && (
                                                                 <span className={`text-xs px-2 py-0.5 rounded-full font-medium ${
                                                                     svc.runtime === 'nodejs' ? 'bg-green-50 text-green-700 border border-green-200' :
@@ -1983,6 +1988,16 @@
                                                             {svc.directory && <span className="text-xs text-gray-400 flex items-center gap-1"><Icon name="folder" size={11} />{svc.directory}</span>}
                                                             {svc.description && <span className="text-xs text-gray-400 italic">{svc.description}</span>}
                                                         </div>
+                                                        {svc.publication?.summary && (
+                                                            <p className="mt-1.5 text-xs text-indigo-700">
+                                                                {svc.status !== 'online' && svc.publication.hostingType === 'static'
+                                                                    ? `Processus arrêté. Nginx sert ${svc.publication.domain} depuis ${svc.publication.root || 'le dossier du site'}.`
+                                                                    : svc.publication.summary}
+                                                                {svc.publication.domain ? (
+                                                                    <> · <a href={`https://${svc.publication.domain}`} target="_blank" rel="noreferrer" className="underline hover:text-indigo-900">{svc.publication.domain}</a></>
+                                                                ) : null}
+                                                            </p>
+                                                        )}
                                                     </div>
                                                 </div>
                                                 <div className="flex items-center gap-3 shrink-0">
@@ -2170,7 +2185,7 @@
                     {/* Modals */}
                     {showAddService && <AddServiceModal projectName={projectName} onClose={() => setShowAddService(false)} onSuccess={() => { setShowAddService(false); loadProject(); }} showToast={showToast} />}
                     {showEditService && <EditServiceModal projectName={projectName} service={showEditService} onClose={() => setShowEditService(null)} onSuccess={() => { setShowEditService(null); loadProject(); }} showToast={showToast} />}
-                    {showLogs && <LogsModal projectName={projectName} serviceName={showLogs} onClose={() => setShowLogs(null)} showToast={showToast} />}
+                    {showLogs && <LogsModal projectName={projectName} serviceName={showLogs} publication={svcList.find(item => item.name === showLogs)?.publication || null} onClose={() => setShowLogs(null)} showToast={showToast} />}
                     {showChangePassword && <ChangePasswordModal projectName={projectName} onClose={() => setShowChangePassword(false)} showToast={showToast} />}
                     {deleteServiceTarget && (
                         <ConfirmDialog
@@ -3408,17 +3423,28 @@
         // ============================================
         // Logs Modal
         // ============================================
-        function LogsModal({ projectName, serviceName, onClose, showToast }) {
+        function LogsModal({ projectName, serviceName, publication, onClose, showToast }) {
+            const tabs = [
+                { id: 'process', label: 'Processus' },
+                { id: 'setup', label: 'Installation' },
+                { id: 'build', label: 'Build' },
+                { id: 'nginx', label: 'Nginx' }
+            ];
+            const [tab, setTab] = useState('process');
             const [logs, setLogs] = useState('Chargement...');
             const [autoRefresh, setAutoRefresh] = useState(false);
             const [resetting, setResetting] = useState(false);
 
             const loadLogs = useCallback(async () => {
-                const result = await api.get(`/api/projects/${projectName}/services/${serviceName}/logs?lines=200`);
-                setLogs(result.success ? (result.data || 'Aucun log disponible') : result.error);
-            }, [projectName, serviceName]);
+                try {
+                    const result = await api.get(`/api/projects/${projectName}/services/${serviceName}/logs?lines=200&type=${encodeURIComponent(tab)}`);
+                    setLogs(result.success ? (result.data || 'Aucun log disponible') : result.error);
+                } catch (error) {
+                    setLogs(error.message || 'Impossible de charger les logs');
+                }
+            }, [projectName, serviceName, tab]);
 
-            useEffect(() => { loadLogs(); }, [loadLogs]);
+            useEffect(() => { setLogs('Chargement...'); loadLogs(); }, [loadLogs]);
 
             useEffect(() => {
                 if (!autoRefresh) return;
@@ -3427,10 +3453,14 @@
             }, [autoRefresh, loadLogs]);
 
             async function handleResetLogs() {
-                if (!confirm('Êtes-vous sûr de vouloir réinitialiser les logs de ce service ?')) return;
+                if (tab === 'nginx') {
+                    showToast('Les journaux Nginx se consultent ici et restent gérés par Nginx', 'info');
+                    return;
+                }
+                if (!confirm('Réinitialiser les logs de cet onglet ?')) return;
                 
                 setResetting(true);
-                const result = await api.post(`/api/projects/${projectName}/services/${serviceName}/reset-logs`);
+                const result = await api.post(`/api/projects/${projectName}/services/${serviceName}/reset-logs`, { type: tab });
                 setResetting(false);
                 
                 if (result.success) {
@@ -3443,6 +3473,16 @@
 
             return (
                 <Modal title={`Logs: ${projectName}-${serviceName}`} onClose={onClose} wide>
+                    {publication?.summary && (
+                        <p className="mb-3 text-xs text-indigo-700 bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-2">{publication.summary}</p>
+                    )}
+                    <div className="flex flex-wrap gap-1 mb-3">
+                        {tabs.map(item => (
+                            <button key={item.id} type="button" onClick={() => setTab(item.id)} className={`px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors ${tab === item.id ? 'bg-primary-600 text-white border-primary-600' : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'}`}>
+                                {item.label}
+                            </button>
+                        ))}
+                    </div>
                     <div className="flex items-center justify-between mb-3">
                         <div className="flex items-center gap-2">
                             <button onClick={loadLogs} className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-gray-50 text-gray-700 border border-gray-300 text-xs transition-colors">
@@ -3455,7 +3495,7 @@
                         </div>
                         <button 
                             onClick={handleResetLogs} 
-                            disabled={resetting}
+                            disabled={resetting || tab === 'nginx'}
                             className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-700 text-xs transition-colors disabled:opacity-50"
                         >
                             <Icon name="trash-2" size={13} /> {resetting ? 'Reset...' : 'Reset logs'}

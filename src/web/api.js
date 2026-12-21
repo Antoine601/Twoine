@@ -559,7 +559,8 @@ router.post('/projects/:name/services/:serviceName/restart', async (req, res) =>
 router.get('/projects/:name/services/:serviceName/logs', async (req, res) => {
     try {
         const lines = parseInt(req.query.lines) || 100;
-        const logs = await services.getServiceLogs(req.params.name, req.params.serviceName, lines);
+        const type = String(req.query.type || 'process');
+        const logs = await services.getServiceLogs(req.params.name, req.params.serviceName, lines, type);
         res.json({ success: true, data: logs });
     } catch (error) {
         logger.error(`API: ${error.message}`);
@@ -572,7 +573,7 @@ router.get('/projects/:name/services/:serviceName/logs', async (req, res) => {
  */
 router.post('/projects/:name/services/:serviceName/reset-logs', async (req, res) => {
     try {
-        await services.resetServiceLogs(req.params.name, req.params.serviceName);
+        await services.resetServiceLogs(req.params.name, req.params.serviceName, String(req.body?.type || req.query.type || 'process'));
         res.json({ success: true, message: 'Logs réinitialisés' });
     } catch (error) {
         logger.error(`API: ${error.message}`);

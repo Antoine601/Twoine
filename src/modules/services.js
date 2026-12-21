@@ -4,11 +4,12 @@
 
 import fs from 'fs';
 import path from 'path';
-import { BASE_PATH, PROJECT_STRUCTURE } from '../config/constants.js';
+import { BASE_PATH, PROJECT_STRUCTURE, TOOL_CONFIG_PATH } from '../config/constants.js';
 import projects from './projects.js';
 import portRanges from './portRanges.js';
 import shell from '../utils/shell.js';
 import logger from '../utils/logger.js';
+import { logFilePaths } from './nginxSite.js';
 
 const SERVICE_RUNTIMES = ['nodejs', 'python', 'php', 'html'];
 
@@ -122,15 +123,90 @@ async function ensureExecutableBins(directory) {
     }
 }
 
-async function runPreparedCommands(directory, commands) {
-    await ensureExecutableBins(directory);
+function safeLogName(value) {
+    return String(value || '').replace(/[^A-Za-z0-9._-]/g, '_');
+}
+
+function serviceLogPath(projectName, serviceName, kind) {
+    return path.join(BASE_PATH, projectName, PROJECT_STRUCTURE.scripts, 'logs', `${safeLogName(serviceName)}-${kind}.log`);
+}
+
+function serviceLogFile(projectName, serviceName, kind) {
+    const file = serviceLogPath(projectName, serviceName, kind);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    return file;
+}
+
+function appendServiceLog(projectName, serviceName, kind, text) {
+    if (!projectName || !serviceName || !text) return;
+    fs.appendFileSync(serviceLogFile(projectName, serviceName, kind), text.endsWith('\n') ? text : `${text}\n`);
+}
+
+function readLogTail(filePath, lines) {
+    try {
+        if (!fs.existsSync(filePath)) return '';
+        const text = fs.readFileSync(filePath, 'utf8');
+        return text.split('\n').slice(-Math.max(1, lines)).join('\n').trim();
+    } catch (error) {
+        return `Lecture impossible: ${error.message}`;
+    }
+}
+
+function loadNginxConfigsSafe() {
+    try {
+        const file = path.join(TOOL_CONFIG_PATH, 'nginx', 'configs.json');
+        const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+        if (Array.isArray(parsed)) return parsed;
+        if (Array.isArray(parsed.configs)) return parsed.configs;
+        return [];
+    } catch {
+        return [];
+    }
+}
+
+function publicationForService(projectName, service) {
+    const directory = service.directory ? path.resolve(service.directory) : '';
+    const matches = loadNginxConfigsSafe().filter(config => {
+        if (config.linkedProject === projectName && config.linkedService === service.name) return true;
+        if (directory && config.root) {
+            const root = path.resolve(config.root);
+            if (root === directory || root.startsWith(directory + path.sep)) return true;
+        }
+        if (config.linkedProject === projectName && !config.linkedService && config.hostingType !== 'static') {
+            const configured = Number(service.port);
+            if (configured && Number(config.port) === configured) return true;
+        }
+        return false;
+    });
+    if (!matches.length) return null;
+    const config = matches.find(item => item.enabled !== false) || matches[0];
+    const staticSite = config.hostingType === 'static';
+    return {
+        domain: config.domain || '',
+        hostingType: staticSite ? 'static' : 'proxy',
+        root: config.root || '',
+        port: config.port || null,
+        enabled: config.enabled !== false,
+        fileName: config.fileName || String(config.domain || '').replace(/[^a-zA-Z0-9.-]/g, '_'),
+        summary: staticSite
+            ? `Nginx sert ${config.domain} depuis ${config.root || 'le dossier du site'}. Le processus peut rester arrêté.`
+            : `Nginx publie ${config.domain} vers le port ${config.port || service.port || '?'}.`
+    };
+}
+
+async function runPreparedCommands(projectName, service, kind, commands) {
+    await ensureExecutableBins(service.directory);
     for (const cmd of commands) {
-        const prepared = prepareServiceCommand(cmd, directory);
+        const prepared = prepareServiceCommand(cmd, service.directory);
+        const header = `\n[${new Date().toISOString()}] ${prepared}\n`;
+        appendServiceLog(projectName, service.name, kind, header);
         logger.info(`  → ${prepared}`);
         try {
-            await shell.execCommand(prepared, { cwd: directory, maxBuffer: 20 * 1024 * 1024 });
+            const result = await shell.execCommand(prepared, { cwd: service.directory, maxBuffer: 20 * 1024 * 1024 });
+            appendServiceLog(projectName, service.name, kind, `${result.stdout || ''}\n${result.stderr || ''}\n✓ ${prepared}\n`);
             logger.success(`  ✓ ${prepared}`);
         } catch (error) {
+            appendServiceLog(projectName, service.name, kind, `${error.stdout || ''}\n${error.stderr || error.message}\n✗ ${prepared}\n`);
             throw new Error(`Erreur lors de l'exécution de "${prepared}": ${error.message}`);
         }
     }
@@ -795,20 +871,20 @@ function buildCommandList(service) {
     return stored.length ? stored : commandList(service.buildCommand);
 }
 
-async function runSetupCommands(service) {
+async function runSetupCommands(projectName, service) {
     const setupCommands = commandList(service.setupCommands);
     if (setupCommands.length === 0) return;
     logger.info(`Exécution des commandes de setup pour ${service.name}...`);
-    await runPreparedCommands(service.directory, setupCommands);
+    await runPreparedCommands(projectName, service, 'setup', setupCommands);
 }
 
-async function runBuildCommands(service) {
+async function runBuildCommands(projectName, service) {
     const commands = buildCommandList(service);
     if (commands.length === 0) {
         throw new Error('Aucune commande de build pour ce service');
     }
     logger.info(`Build de ${service.name}...`);
-    await runPreparedCommands(service.directory, commands);
+    await runPreparedCommands(projectName, service, 'build', commands);
 }
 
 /**
@@ -832,9 +908,9 @@ export async function startService(projectName, serviceName, runSetup = true) {
 
     // Exécuter les commandes de setup si demandé
     if (runSetup) {
-        await runSetupCommands(service);
+        await runSetupCommands(projectName, service);
         if (buildCommandList(service).length) {
-            await runBuildCommands(service);
+            await runBuildCommands(projectName, service);
         }
     }
 
@@ -983,7 +1059,8 @@ export async function getAllServicesStatus(projectName) {
             ...service,
             ...status,
             ports: portsForService(service, status, context),
-            hasStartModes: serviceHasStartModes(service)
+            hasStartModes: serviceHasStartModes(service),
+            publication: publicationForService(projectName, service)
         });
     }
 
@@ -997,11 +1074,35 @@ export async function getAllServicesStatus(projectName) {
  * @param {number} lines - Nombre de lignes
  * @returns {Promise<string>}
  */
-export async function getServiceLogs(projectName, serviceName, lines = 50) {
+export async function getServiceLogs(projectName, serviceName, lines = 50, type = 'process') {
     const service = getService(projectName, serviceName);
     
     if (!service) {
         throw new Error(`Le service ${serviceName} n'existe pas`);
+    }
+
+    if (type === 'setup' || type === 'build') {
+        const text = readLogTail(serviceLogPath(projectName, serviceName, type), lines);
+        return text || (type === 'setup'
+            ? 'Aucun log d\'installation enregistré. Relancez l\'installation pour le conserver ici.'
+            : 'Aucun log de build enregistré. Relancez le build pour le conserver ici.');
+    }
+
+    if (type === 'nginx') {
+        const publication = publicationForService(projectName, service);
+        if (!publication) return 'Aucune configuration Nginx ne publie ce service.';
+        const logs = logFilePaths(publication.fileName);
+        const access = readLogTail(logs.access, lines);
+        const error = readLogTail(logs.error, lines);
+        return [
+            publication.summary,
+            '',
+            '--- Accès ---',
+            access || 'Aucun journal d\'accès lisible.',
+            '',
+            '--- Erreurs ---',
+            error || 'Aucun journal d\'erreur lisible.'
+        ].join('\n');
     }
 
     const pm2Name = service.pm2Name || `${projectName}-${serviceName}`;
@@ -1019,11 +1120,21 @@ export async function getServiceLogs(projectName, serviceName, lines = 50) {
  * @param {string} serviceName - Nom du service
  * @returns {Promise<void>}
  */
-export async function resetServiceLogs(projectName, serviceName) {
+export async function resetServiceLogs(projectName, serviceName, type = 'process') {
     const service = getService(projectName, serviceName);
     
     if (!service) {
         throw new Error(`Le service ${serviceName} n'existe pas`);
+    }
+
+    if (type === 'setup' || type === 'build') {
+        const file = serviceLogPath(projectName, serviceName, type);
+        if (fs.existsSync(file)) fs.writeFileSync(file, '');
+        logger.success(`Logs ${type} du service ${serviceName} réinitialisés`);
+        return;
+    }
+    if (type === 'nginx') {
+        throw new Error('Les journaux Nginx se consultent ici et ne sont pas effacés depuis ce service');
     }
 
     const pm2Name = service.pm2Name || `${projectName}-${serviceName}`;
@@ -1050,7 +1161,7 @@ export async function runBuildOnly(projectName, serviceName) {
     if (!fs.existsSync(service.directory)) {
         throw new Error(`Le dossier du service n'existe pas: ${service.directory}`);
     }
-    await runBuildCommands(service);
+    await runBuildCommands(projectName, service);
     logger.success(`Build du service ${serviceName} terminé`);
 }
 
@@ -1067,7 +1178,7 @@ export async function runSetupOnly(projectName, serviceName) {
     }
 
     logger.info(`Exécution du setup pour ${serviceName}...`);
-    await runSetupCommands(service);
+    await runSetupCommands(projectName, service);
     logger.success(`Setup du service ${serviceName} terminé`);
 }
 
