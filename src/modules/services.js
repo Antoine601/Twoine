@@ -333,7 +333,18 @@ function commandForStart(service) {
 export function pm2StartOptions(command) {
     const text = String(command || '');
     const finishes = /\b(build|preview|tsc|compile|test)\b/.test(text);
-    return finishes ? '--no-autorestart' : '--stop-exit-codes 0';
+    if (finishes) return '--no-autorestart';
+    // npm peut mettre plus d'une seconde avant de planter : sans min-uptime, PM2 relance sans fin.
+    return '--stop-exit-codes 0 --min-uptime 10000 --max-restarts 8 --exp-backoff-restart-delay 200';
+}
+
+export function isCrashLoop(pm2Status) {
+    if (!pm2Status || pm2Status.pm2_env?.status !== 'online') return false;
+    const restarts = pm2Status.pm2_env?.restart_time || 0;
+    const exitCode = pm2Status.pm2_env?.exit_code;
+    const startedAt = pm2Status.pm2_env?.pm_uptime;
+    if (restarts < 3 || exitCode == null || exitCode === 0 || !startedAt) return false;
+    return (Date.now() - startedAt) < 15000;
 }
 
 function serviceHasStartModes(service) {
@@ -1025,7 +1036,8 @@ export async function getServiceStatus(projectName, serviceName) {
             uptime: null,
             restarts: 0,
             memory: null,
-            cpu: null
+            cpu: null,
+            crashLoop: false
         };
     }
 
@@ -1038,7 +1050,8 @@ export async function getServiceStatus(projectName, serviceName) {
         uptime: pm2Status.pm2_env?.pm_uptime || null,
         restarts: pm2Status.pm2_env?.restart_time || 0,
         memory: pm2Status.monit?.memory || null,
-        cpu: pm2Status.monit?.cpu || null
+        cpu: pm2Status.monit?.cpu || null,
+        crashLoop: isCrashLoop(pm2Status)
     };
 }
 
@@ -1244,6 +1257,7 @@ export default {
     detectServiceCommands,
     startService,
     pm2StartOptions,
+    isCrashLoop,
     stopService,
     restartService,
     getServiceStatus,

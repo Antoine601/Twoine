@@ -952,9 +952,9 @@
         // ============================================
         // Status Badge
         // ============================================
-        function StatusBadge({ status, exitCode }) {
-            const isOnline = status === 'online';
-            const isError = status === 'errored';
+        function StatusBadge({ status, exitCode, crashLoop }) {
+            const isOnline = status === 'online' && !crashLoop;
+            const isError = status === 'errored' || crashLoop;
             const finished = !isOnline && !isError && exitCode === 0;
             return (
                 <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-xs font-medium ${isOnline ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : isError ? 'bg-red-50 text-red-700 border border-red-200' : finished ? 'bg-sky-50 text-sky-700 border border-sky-200' : 'bg-gray-100 text-gray-600 border border-gray-200'}`}>
@@ -1943,7 +1943,7 @@
                                         <div className="px-6 py-4 hover:bg-gray-50/70 transition-colors group">
                                             <div className="flex items-center justify-between gap-4">
                                                 <div className="flex items-center gap-4 flex-1 min-w-0">
-                                                    <StatusBadge status={svc.status} exitCode={svc.exitCode} />
+                                                    <StatusBadge status={svc.status} exitCode={svc.exitCode} crashLoop={svc.crashLoop} />
                                                     <div className="min-w-0">
                                                         <div className="flex flex-wrap items-center gap-2">
                                                             <p className="font-semibold text-gray-900">{svc.name}</p>
@@ -1988,6 +1988,9 @@
                                                             {svc.directory && <span className="text-xs text-gray-400 flex items-center gap-1"><Icon name="folder" size={11} />{svc.directory}</span>}
                                                             {svc.description && <span className="text-xs text-gray-400 italic">{svc.description}</span>}
                                                         </div>
+                                                        {svc.crashLoop && (
+                                                            <p className="mt-1.5 text-xs text-red-700">Le processus s'arrête tout de suite et PM2 le relance. Ouvrez les logs pour voir l'erreur.</p>
+                                                        )}
                                                         {svc.publication?.summary && (
                                                             <p className="mt-1.5 text-xs text-indigo-700">
                                                                 {svc.status !== 'online' && svc.publication.hostingType === 'static'
@@ -2005,7 +2008,7 @@
                                                     {svc.memory > 0 && <span className="text-xs text-gray-400 hidden lg:block">{Math.round(svc.memory / 1024 / 1024)} MB</span>}
                                                     {svc.restarts > 0 && <span className="text-xs text-amber-600 font-medium">{svc.restarts}↺</span>}
                                                     <div className="flex gap-0.5">
-                                                        {svc.status !== 'online' ? (
+                                                        {svc.status !== 'online' && !svc.crashLoop ? (
                                                             <>
                                                                 <button onClick={() => handleServiceAction(svc.name, 'setup')} disabled={actionLoading === `${svc.name}-setup`} className="p-1.5 rounded-lg hover:bg-amber-50 text-gray-400 hover:text-amber-600 transition-colors" title="Setup uniquement"><Icon name="settings" size={15} /></button>
                                                                 <button onClick={() => handleServiceAction(svc.name, 'build')} disabled={actionLoading === `${svc.name}-build`} className="p-1.5 rounded-lg hover:bg-violet-50 text-gray-400 hover:text-violet-700 transition-colors" title="Lancer le build"><Icon name="hammer" size={15} /></button>
@@ -10882,14 +10885,14 @@
                                             </thead>
                                             <tbody className="divide-y divide-gray-200">
                                                 {byProject[group].map(proc => (
-                                                    <tr key={proc.name} className={proc.errored ? 'bg-red-50' : 'hover:bg-gray-50'}>
+                                                    <tr key={proc.name} className={proc.errored || proc.crashLoop ? 'bg-red-50' : 'hover:bg-gray-50'}>
                                                         <td className="px-4 py-3 text-sm font-medium text-gray-900">
                                                             <div>{proc.serviceName || proc.name}</div>
                                                             <div className="text-xs text-gray-400 font-normal">{proc.name}</div>
                                                         </td>
                                                         <td className="px-4 py-3">
-                                                            <StatusBadge status={proc.pm2_env?.status} exitCode={proc.exitCode} />
-                                                            {proc.errored && <div className="text-xs text-red-700 mt-1">En erreur{proc.exitCode != null ? ` · code ${proc.exitCode}` : ''}</div>}
+                                                            <StatusBadge status={proc.pm2_env?.status} exitCode={proc.exitCode} crashLoop={proc.crashLoop} />
+                                                            {(proc.errored || proc.crashLoop) && <div className="text-xs text-red-700 mt-1">{proc.crashLoop ? 'Redémarrage en boucle' : 'En erreur'}{proc.exitCode != null ? ` · code ${proc.exitCode}` : ''}</div>}
                                                         </td>
                                                         <td className="px-4 py-3 text-sm font-medium text-sky-700">{Array.isArray(proc.listenPorts) && proc.listenPorts.length ? proc.listenPorts.join(', ') : '—'}</td>
                                                         <td className="px-4 py-3">
