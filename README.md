@@ -1,318 +1,164 @@
-# Twoine
+<p align="center">
+  <img src="docs/logo.png" alt="Twoine" width="420" />
+</p>
 
-Twoine est un gestionnaire de projets pour un serveur **Ubuntu 22.04**. Il réunit, dans une interface web et une interface en ligne de commande, la création de projets isolés, le dépôt de fichiers en SFTP, le lancement des services avec PM2, la publication Nginx, les certificats SSL, les bases de données et le suivi des ports.
+<p align="center">
+  <strong>Gérez vos sites et vos applications sur un serveur Ubuntu, depuis une seule interface.</strong>
+</p>
 
-L’interface web tourne sur le port **3847**. Une instance de production est disponible sur [twoine.vitagroup.fr](https://twoine.vitagroup.fr).
+<p align="center">
+  <img src="https://readme-typing-svg.herokuapp.com?font=Outfit&weight=600&size=22&pause=1200&color=216CF3&center=true&vCenter=true&width=640&lines=D%C3%A9posez+vos+fichiers;D%C3%A9marrez+vos+services;Publiez+vos+sites+en+HTTPS;Suivez+ce+qui+tourne" alt="Twoine en une phrase" />
+</p>
 
-Les captures ci-dessous viennent de cette instance. Le nom du compte connecté, les identifiants de bases et les adresses internes ont été masqués.
+<p align="center">
+  <a href="https://github.com/Antoine601/Twoine"><img src="https://img.shields.io/github/stars/Antoine601/Twoine?style=for-the-badge&logo=github&color=216CF3&labelColor=000415" alt="Stars" /></a>
+  <a href="https://github.com/Antoine601/Twoine/releases"><img src="https://img.shields.io/github/v/release/Antoine601/Twoine?style=for-the-badge&color=2393F4&labelColor=000415" alt="Release" /></a>
+  <img src="https://img.shields.io/badge/Ubuntu-22.04-E95420?style=for-the-badge&logo=ubuntu&logoColor=white" alt="Ubuntu 22.04" />
+  <img src="https://img.shields.io/badge/Node.js-20%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white" alt="Node.js 20+" />
+  <img src="https://img.shields.io/badge/Licence-MIT-216CF3?style=for-the-badge&labelColor=000415" alt="Licence MIT" />
+</p>
 
-## À quoi sert Twoine
+<p align="center">
+  <a href="#a-quoi-ca-sert">À quoi ça sert</a> ·
+  <a href="#en-4-gestes">En 4 gestes</a> ·
+  <a href="#captures">Captures</a> ·
+  <a href="#installation">Installation</a> ·
+  <a href="#api">API</a>
+</p>
 
-Sur un serveur qui héberge plusieurs applications, Twoine donne un cadre commun :
+<p align="center">
+  <img src="https://skillicons.dev/icons?i=nodejs,express,react,nginx,ubuntu,mysql,mongodb,postgres" alt="Technologies Twoine" />
+</p>
 
-- chaque projet vit dans `/var/www/<projet>` avec un utilisateur SFTP dédié ;
-- chaque service est un processus PM2, avec commande de démarrage, port et journaux ;
-- chaque site public passe par une configuration Nginx, éventuellement en HTTPS ;
-- les bases MySQL, MongoDB et PostgreSQL se découvrent, se testent et s’assignent à un projet ;
-- les plages de ports évitent que deux services se marchent dessus.
+---
 
-L’interface se rafraîchit automatiquement toutes les 15 secondes. Une recherche globale, avec un filtre de portée, retrouve un projet, un service, une configuration Nginx, un certificat, une base, une clé API, un utilisateur, un processus PM2 ou un modèle IA.
+## À quoi ça sert
 
-## Tableau de bord
+Twoine est le tableau de bord de votre serveur.
 
-Le tableau de bord résume le serveur : nombre de projets, nombre de services, services en ligne et services arrêtés. Les projets récents sont groupés en dossiers, avec le compte SFTP, le nombre de services actifs et l’état du projet. Depuis cette page, on crée un projet ou on régénère tous les scripts.
+Vous créez un projet, vous y déposez vos fichiers, vous démarrez le site, puis vous le publiez avec Nginx et HTTPS. Les bases de données, les ports et l’état des services restent visibles au même endroit.
+
+L’interface web écoute le port **3847**. Une instance est en ligne sur [twoine.vitagroup.fr](https://twoine.vitagroup.fr).
+
+> Les captures viennent de cette instance. Le compte, les ports et les noms SFTP sont floutés.
+
+## En 4 gestes
+
+| 1. Créer | 2. Déposer | 3. Démarrer | 4. Publier |
+| :---: | :---: | :---: | :---: |
+| Un projet, un dossier, un accès SFTP | Les fichiers du site, par SFTP ou depuis le navigateur | Le service tourne, les journaux sont lisibles | Nginx, domaine et certificat HTTPS |
+
+## Captures
+
+### Vue d’ensemble
+
+Le tableau de bord montre combien de projets et de services sont en ligne.
 
 ![Tableau de bord Twoine](docs/screenshots/tableau-de-bord.png)
 
-## Projets et accès SFTP
+### Projets
 
-La page Projets liste les environnements du serveur. Un projet peut être rangé dans un dossier, renommé ou supprimé. La création prépare le dossier du projet, l’utilisateur SFTP en chroot et les scripts de gestion.
+Chaque projet a son espace. On le range, on l’ouvre, on voit s’il tourne.
 
 ![Liste des projets](docs/screenshots/projets.png)
 
-Chaque projet a cette structure :
+### Services
 
-```
-/var/www/nom-projet/
-├── sites/              # Fichiers accessibles en SFTP
-│   ├── service1/
-│   └── service2/
-├── scripts/            # Scripts générés : start, stop, restart, status
-└── project.json        # Configuration du projet
-```
+Sur un projet, on démarre, on arrête, on lit les journaux et on voit le domaine publié.
 
-L’utilisateur SFTP s’appelle `sftp_<projet>`. Il est limité à son projet, sans shell (`nologin`). Le mot de passe se change depuis la fiche du projet. Un gestionnaire de fichiers web permet aussi de parcourir l’arborescence, de créer des dossiers, de renommer, de télécharger et d’envoyer plusieurs fichiers avec une barre de progression.
+![Services d’un projet](docs/screenshots/projet-goi.png)
 
-## Services, ports et publication
+### Le reste du serveur
 
-La fiche d’un projet montre ses services, leur état, le mode de démarrage développement ou production, le port écouté et le domaine publié par Nginx. On peut tout démarrer ou tout arrêter, ajouter un service, lancer un build, consulter les journaux et forcer un port.
+| Bases de données | Nginx | HTTPS |
+| :---: | :---: | :---: |
+| ![Bases de données](docs/screenshots/bases-de-donnees.png) | ![Nginx](docs/screenshots/nginx.png) | ![SSL](docs/screenshots/ssl.png) |
 
-![Services du projet GOI](docs/screenshots/projet-goi.png)
+| Ports | PM2 |
+| :---: | :---: |
+| ![Plages de ports](docs/screenshots/plages-de-ports.png) | ![Statut PM2](docs/screenshots/statut-pm2.png) |
 
-À la création d’un service, Twoine propose une pile : Node.js, PHP, HTML ou Python, avec détection automatique du type d’application. La commande de démarrage peut différer entre développement et production. Le port est détecté automatiquement ; on peut aussi le forcer. Si la commande de production n’écoute pas le port prévu, l’interface le signale.
+## Ce que vous pouvez faire
 
-Un service publié affiche le domaine Nginx. Si le site est servi en statique depuis un dossier `dist` alors que le processus PM2 est arrêté, Twoine l’indique : la page reste joignable grâce à Nginx. Les journaux sont séparés en onglets Processus, Installation, Build et Nginx.
-
-Les commandes finies, comme un build, démarrent sans redémarrage automatique. Les services longs sont suivis par PM2. Un processus qui redémarre en boucle est signalé dans l’interface.
-
-## Statut PM2
-
-La page Statut PM2 regroupe les processus par projet. Pour chacun, elle affiche l’état, le port détecté, le port défini, le PID, le CPU, la mémoire, le nombre de redémarrages et la commande. Un port forcé se distingue du mode automatique.
-
-![Statut PM2 groupé par projet](docs/screenshots/statut-pm2.png)
-
-## Bases de données
-
-Twoine détecte les bases présentes sur le serveur. MySQL, MongoDB et PostgreSQL sont pris en charge. Chaque base peut être testée, assignée à un projet, ouverte dans l’éditeur intégré, ou retirée d’un projet.
-
-![Bases de données détectées](docs/screenshots/bases-de-donnees.png)
-
-L’éditeur permet de parcourir les tables MySQL ou PostgreSQL, de lire leur structure et leurs données page par page, et d’exécuter une requête. Pour MongoDB, on parcourt les collections, on lance une opération JSON et on importe un fichier BSON par glisser-déposer.
-
-Les administrateurs voient toutes les bases. Un utilisateur standard ne voit que les bases des projets qui lui sont assignés. La chaîne de connexion se copie depuis la fiche de la base ; elle n’apparaît pas dans les captures de ce README.
-
-## Nginx
-
-La page Nginx liste les sites, reverse proxies et publications statiques. On crée une configuration, on l’active ou on la désactive, on l’édite en formulaire ou en fichier brut, on lit les journaux d’accès et d’erreurs, on restaure la version précédente, on teste la configuration et on recharge Nginx.
-
-![Configurations Nginx](docs/screenshots/nginx.png)
-
-Une configuration peut viser un port local, un autre hôte du réseau, ou un dossier statique. Les redirections de chemin, par exemple `/atmos` vers un autre service, se règlent dans la même fiche. Les sites se rangent dans des dossiers. La taille maximale d’envoi, les pages d’erreur et la configuration globale de Nginx se modifient aussi depuis cette page.
-
-## Certificats SSL
-
-La page SSL obtient, installe et renouvelle des certificats Let’s Encrypt. Chaque certificat affiche le domaine, la validité, les dates d’émission et d’expiration, et les chemins des fichiers. On peut consulter les détails, renouveler, vérifier, télécharger le certificat et gérer le renouvellement automatique via `certbot.timer`. Des modèles accélèrent la création.
-
-![Certificats SSL](docs/screenshots/ssl.png)
-
-## Plages de ports
-
-Chaque projet peut recevoir une ou plusieurs plages de ports, avec un libellé. Un projet sans plage accepte tous les ports. On peut appliquer la même plage à tous les projets, filtrer la liste, puis ouvrir une ligne pour modifier les plages d’un projet.
-
-![Plages de ports par projet](docs/screenshots/plages-de-ports.png)
-
-## Comptes, clés API et modèles IA
-
-L’interface web a une authentification multi-utilisateurs. Un administrateur gère les comptes, les rôles et les projets assignés. Les clés API servent aux appels programmatiques : création, régénération et suivi d’usage. La page Modèles IA permet d’installer des modèles locaux, de voir leur état et de les interroger depuis Twoine.
-
-Ces écrans contiennent des secrets. Ils ne sont pas illustrés ici.
-
-## Export et import
-
-Depuis la barre latérale, un administrateur peut exporter la configuration Twoine et la réimporter. Cela sert à sauvegarder ou à déplacer la description des projets, sans remplacer une sauvegarde des fichiers applicatifs eux-mêmes.
-
-## Interface en ligne de commande
-
-La CLI reste disponible pour créer un projet, gérer les services et lancer les menus interactifs.
-
-```bash
-sudo npm start
-sudo npm run dev
-```
-
-## Prérequis
-
-- Ubuntu 22.04 LTS
-- Node.js 20 ou plus
-- PM2 installé globalement : `npm install -g pm2`
-- Nginx, pour la publication des sites
-- Certbot, pour les certificats Let’s Encrypt
-- MySQL, MongoDB ou PostgreSQL, selon les bases à gérer
-- Accès root (`sudo`)
+- Créer un projet isolé, avec un utilisateur SFTP limité à ce projet
+- Envoyer plusieurs fichiers, parcourir les dossiers, télécharger
+- Ajouter un service Node.js, PHP, HTML ou Python
+- Démarrer, arrêter, builder et lire les journaux
+- Voir si le site est publié, même si le processus est arrêté
+- Détecter les bases MySQL, MongoDB et PostgreSQL, puis les ouvrir
+- Créer une configuration Nginx et un certificat Let’s Encrypt
+- Réserver des plages de ports par projet
+- Chercher un projet, un service, un domaine ou un processus
 
 ## Installation
+
+**Prérequis :** Ubuntu 22.04, Node.js 20+, PM2, Nginx, et un accès `sudo`.
 
 ```bash
 git clone https://github.com/Antoine601/Twoine.git
 cd Twoine
 npm install
-```
-
-Lancer l’interface web :
-
-```bash
 sudo npm run web
 ```
 
-En développement, avec rechargement automatique :
+Ouvrez ensuite [http://localhost:3847](http://localhost:3847).
+
+Pour la ligne de commande :
 
 ```bash
-sudo npm run web:dev
+sudo npm start
 ```
 
-L’interface est alors accessible sur [http://localhost:3847](http://localhost:3847).
-
-## Mise à jour
+Mise à jour :
 
 ```bash
 npm run update
 ```
 
-Cette commande récupère `origin/main`, réinstalle les dépendances, puis il faut redémarrer le processus Twoine.
+## Premier parcours
 
-## Parcours courant
+1. Connectez-vous à l’interface.
+2. Créez un projet.
+3. Déposez les fichiers dans le projet.
+4. Ajoutez le service et démarrez-le.
+5. Publiez le domaine, puis activez HTTPS.
 
-1. Se connecter à l’interface web.
-2. Créer un projet et noter l’utilisateur SFTP.
-3. Envoyer les fichiers dans `sites/`, par SFTP ou avec le gestionnaire de fichiers.
-4. Ajouter chaque service, choisir la pile, vérifier le port et la commande de démarrage.
-5. Démarrer le service, puis lire les journaux si le démarrage échoue.
-6. Créer la configuration Nginx, puis le certificat SSL si le site doit être en HTTPS.
-7. Assigner la base de données au projet si l’application en a besoin.
+## API
 
-Connexion SFTP :
+<details>
+<summary>Voir les routes principales</summary>
 
-```bash
-sftp sftp_nom-projet@votre-serveur
-```
+**Projets et services**
 
-## API REST
+- `GET /api/projects`
+- `POST /api/projects`
+- `POST /api/projects/:name/services`
+- `POST /api/projects/:name/services/:serviceName/start`
+- `POST /api/projects/:name/services/:serviceName/stop`
+- `GET /api/projects/:name/services/:serviceName/logs`
 
-L’interface web s’appuie sur une API REST. Les appels authentifiés envoient les en-têtes de session. Les principaux groupes :
+**Fichiers, bases, Nginx, SSL**
 
-### Projets et services
+- `GET /api/projects/:name/files`
+- `POST /api/projects/:name/files/upload`
+- `GET /api/databases`
+- `GET /api/nginx/configs`
+- `GET /api/ssl/certificates`
+- `GET /api/pm2/status`
+- `GET /api/search`
 
-- `GET /api/projects` — liste des projets
-- `GET /api/projects/:name` — détail d’un projet
-- `POST /api/projects` — créer un projet
-- `PUT /api/projects/:name/rename` — renommer un projet
-- `DELETE /api/projects/:name` — supprimer un projet
-- `GET /api/projects/:name/services` — liste des services
-- `POST /api/projects/:name/services` — ajouter un service
-- `PUT /api/projects/:name/services/:serviceName` — modifier un service
-- `POST /api/projects/:name/services/:serviceName/start` — démarrer
-- `POST /api/projects/:name/services/:serviceName/stop` — arrêter
-- `POST /api/projects/:name/services/:serviceName/restart` — redémarrer
-- `POST /api/projects/:name/services/:serviceName/build` — lancer le build
-- `GET /api/projects/:name/services/:serviceName/logs` — journaux
-- `POST /api/projects/:name/services/:serviceName/force-port` — forcer le port
-- `POST /api/projects/:name/services/:serviceName/start-mode` — mode développement ou production
+</details>
 
-### Fichiers
+## Dépôt
 
-- `GET /api/projects/:name/files` — lister un dossier
-- `POST /api/projects/:name/files/upload` — envoyer des fichiers
-- `GET /api/projects/:name/files/download` — télécharger un fichier
-- `POST /api/projects/:name/files/mkdir` — créer un dossier
-- `PUT /api/projects/:name/files/rename` — renommer
-- `DELETE /api/projects/:name/files` — supprimer
-
-### Bases de données
-
-- `GET /api/databases` — liste des bases
-- `POST /api/databases/mysql` — créer une base MySQL
-- `POST /api/databases/mongodb` — créer une base MongoDB
-- `POST /api/databases/postgresql` — créer une base PostgreSQL
-- `POST /api/databases/:id/assign` — assigner une base à un projet
-- `GET /api/databases/:id/connection-string` — chaîne de connexion
-- `POST /api/databases/:id/query` — exécuter une requête
-- `POST /api/databases/:id/import-bson` — importer un fichier BSON
-
-### Nginx, SSL et ports
-
-- `GET /api/nginx/configs` — configurations Nginx
-- `POST /api/nginx/configs` — créer une configuration
-- `POST /api/nginx/reload` — recharger Nginx
-- `POST /api/nginx/test` — tester la configuration
-- `GET /api/ssl/certificates` — certificats
-- `POST /api/ssl/certificates` — obtenir un certificat
-- `POST /api/ssl/certificates/:id/renew` — renouveler
-- `GET /api/port-ranges` — plages de ports
-- `PUT /api/port-ranges/:projectName` — modifier les plages d’un projet
-- `GET /api/pm2/status` — statut PM2
-- `GET /api/search` — recherche globale
-
-### Comptes et administration
-
-- `POST /api/auth/login` — connexion
-- `GET /api/users` — utilisateurs
-- `GET /api/api-keys` — clés API
-- `GET /api/admin/ai-models` — modèles IA
-- `POST /api/export` — exporter la configuration
-- `POST /api/import` — importer la configuration
-
-## Architecture
-
-```
-src/
-├── config/
-│   └── constants.js
-├── modules/
-│   ├── projects.js         # Projets
-│   ├── services.js         # Services PM2
-│   ├── scripts.js          # Scripts bash
-│   ├── databases.js        # MySQL, MongoDB, PostgreSQL
-│   ├── sftp.js             # Utilisateurs SFTP
-│   ├── fileManager.js      # Gestionnaire de fichiers
-│   ├── nginx.js            # Configurations Nginx
-│   ├── nginxSite.js        # Génération des sites Nginx
-│   ├── ssl.js              # Certificats Let’s Encrypt
-│   ├── portRanges.js       # Plages de ports
-│   ├── users.js            # Comptes et permissions
-│   ├── apiKeys.js          # Clés API
-│   ├── aiModels.js         # Modèles IA
-│   └── layout.js           # Dossiers de l’interface
-├── ui/
-│   └── menu.js             # Menus CLI
-├── utils/
-│   ├── logger.js
-│   └── shell.js
-├── web/
-│   ├── server.js           # Serveur Express
-│   ├── api.js              # Routes REST
-│   └── public/
-│       └── index.html      # Interface React
-└── index.js                # Point d’entrée CLI
-```
-
-## Technologies
-
-**Serveur**
-
-- Node.js 20+
-- Express
-- PM2
-- Nginx
-- Certbot
-- mysql2, mongodb, pg
-
-**Interface**
-
-- React 18
-- Tailwind CSS
-- Lucide
-- Un seul fichier HTML, sans étape de build
-
-**CLI**
-
-- Inquirer
-- Chalk, Boxen, Figlet
-
-## Sécurité
-
-- Chaque projet a son utilisateur SFTP, en chroot, sans shell.
-- Les mots de passe, clés API et chaînes de connexion ne doivent pas être publiés.
-- Twoine s’exécute avec les droits root, car il gère les utilisateurs système, SSH, Nginx, Certbot et PM2.
-- Sauvegardez `/etc/ssh/sshd_config` et les configurations Nginx avant une modification importante.
-- Les journaux sont dans `/var/log/nodejs-project-manager/`.
-- La configuration est dans `/etc/nodejs-project-manager/`.
-
-## Contribution
-
-1. Fork du dépôt
-2. Branche : `git checkout -b feature/ma-fonctionnalite`
-3. Commit
-4. Push
-5. Pull request
+<p align="center">
+  <img src="https://github-readme-stats.vercel.app/api/pin/?username=Antoine601&repo=Twoine&hide_border=true&bg_color=000415&title_color=2393F4&text_color=FFFFFF&icon_color=216CF3" alt="Carte du dépôt Twoine" />
+</p>
 
 ## Licence
 
-Le fichier `package.json` déclare la licence MIT. Aucun fichier `LICENSE` n’est présent dans le dépôt.
+Le `package.json` déclare la licence MIT. Aucun fichier `LICENSE` n’est présent dans le dépôt.
 
 ## Auteur
 
-**Antoine601**
-
-- GitHub : [@Antoine601](https://github.com/Antoine601)
-- Dépôt : [Twoine](https://github.com/Antoine601/Twoine)
-- Suivi : [Issues](https://github.com/Antoine601/Twoine/issues)
+**Antoine601** · [GitHub](https://github.com/Antoine601) · [Issues](https://github.com/Antoine601/Twoine/issues)
