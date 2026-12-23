@@ -13,6 +13,9 @@ CYAN='\033[0;36m'
 NC='\033[0m' # No Color
 
 INSTALL_DIR="/opt/nodejs-project-manager"
+REPO_URL="https://github.com/Antoine601/Twoine"
+TWOINE_REF="${TWOINE_REF:-main}"
+WEB_PORT="${WEB_PORT:-3847}"
 
 echo -e "${CYAN}"
 echo "╔══════════════════════════════════════════════╗"
@@ -34,10 +37,14 @@ if [ -f /etc/os-release ]; then
     . /etc/os-release
     if [[ "$ID" != "ubuntu" ]]; then
         echo -e "${YELLOW}⚠ Ce script est conçu pour Ubuntu. Votre système: $ID${NC}"
-        read -p "Continuer quand même ? (y/n) " -n 1 -r
-        echo
-        if [[ ! $REPLY =~ ^[Yy]$ ]]; then
-            exit 1
+        if [ -t 0 ]; then
+            read -p "Continuer quand même ? (y/n) " -n 1 -r
+            echo
+            if [[ ! $REPLY =~ ^[Yy]$ ]]; then
+                exit 1
+            fi
+        else
+            echo -e "${YELLOW}⚠ Installation non interactive : poursuite sur ce système.${NC}"
         fi
     fi
 else
@@ -298,13 +305,38 @@ echo -e "${CYAN}[12/14]${NC} Installation de l'outil..."
 
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
 
+has_source() {
+    [ -f "$1/package.json" ] && [ -d "$1/src" ]
+}
+
+download_source() {
+    local tmp archive extracted
+    tmp="$(mktemp -d)"
+    archive="$tmp/twoine.tar.gz"
+
+    echo "Téléchargement de Twoine (${TWOINE_REF})..."
+    if [[ "$TWOINE_REF" == v* ]]; then
+        curl -fsSL "$REPO_URL/archive/refs/tags/${TWOINE_REF}.tar.gz" -o "$archive"
+    else
+        curl -fsSL "$REPO_URL/archive/refs/heads/${TWOINE_REF}.tar.gz" -o "$archive"
+    fi
+
+    tar -xzf "$archive" -C "$tmp"
+    extracted="$(find "$tmp" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    if ! has_source "$extracted"; then
+        echo -e "${RED}✖ Archive Twoine invalide${NC}"
+        exit 1
+    fi
+    SCRIPT_DIR="$extracted"
+}
+
+if ! has_source "$SCRIPT_DIR"; then
+    download_source
+fi
+
 if [ "$SCRIPT_DIR" != "$INSTALL_DIR" ]; then
-    # Créer le dossier d'installation
     mkdir -p "$INSTALL_DIR"
-    
-    # Copier les fichiers
-    cp -r "$SCRIPT_DIR"/* "$INSTALL_DIR/"
-    
+    cp -a "$SCRIPT_DIR"/. "$INSTALL_DIR/"
     echo -e "${GREEN}✔ Fichiers copiés vers $INSTALL_DIR${NC}"
 else
     echo -e "${GREEN}✔ Déjà dans le dossier d'installation${NC}"
@@ -340,11 +372,15 @@ chmod 700 /etc/ssl/twoine/private
 echo -e "${CYAN}[14/14]${NC} Création des dossiers SSL..."
 echo -e "${GREEN}✔ Dossiers créés${NC}"
 
-# Configurer PM2 au démarrage
+# Démarrer l'interface web
 echo ""
-echo -e "${YELLOW}Configuration de PM2 au démarrage...${NC}"
-pm2 startup systemd -u root --hp /root 2>/dev/null || true
-pm2 save 2>/dev/null || true
+echo -e "${YELLOW}Démarrage de l'interface web...${NC}"
+cd "$INSTALL_DIR"
+pm2 delete twoine-web >/dev/null 2>&1 || true
+WEB_PORT="$WEB_PORT" pm2 start src/web/server.js --name twoine-web
+pm2 startup systemd -u root --hp /root >/dev/null 2>&1 || true
+pm2 save >/dev/null 2>&1 || true
+echo -e "${GREEN}✔ Interface web démarrée${NC}"
 
 echo ""
 echo -e "${GREEN}╔══════════════════════════════════════════════╗${NC}"
@@ -362,7 +398,10 @@ echo -e "  • Ollama: $(systemctl is-active ollama 2>/dev/null || echo 'install
 echo -e "  • Nginx: $(systemctl is-active nginx)"
 echo -e "  • Certbot: $(certbot --version 2>&1 | awk '{print $2}')"
 echo ""
-echo -e "${CYAN}Pour lancer l'outil:${NC}"
+echo -e "${CYAN}Interface web:${NC}"
+echo -e "  ${YELLOW}http://localhost:${WEB_PORT}${NC}"
+echo ""
+echo -e "${CYAN}Pour lancer l'outil en ligne de commande:${NC}"
 echo -e "  ${YELLOW}sudo project-manager${NC}"
 echo ""
 echo -e "${CYAN}Ou directement:${NC}"
