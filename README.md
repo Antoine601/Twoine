@@ -92,13 +92,20 @@ Sur un projet, on démarre, on arrête, on lit les journaux et on voit le domain
 
 ## Installation
 
-**Prérequis :** Ubuntu 22.04, Node.js 20+, PM2, Nginx, et un accès `sudo`.
+**Prérequis :** Ubuntu 22.04 et un accès `sudo`. Le script `install.sh` est le fichier à publier dans la release GitHub.
+
+Depuis une release :
+
+```bash
+curl -fsSL https://github.com/Antoine601/Twoine/releases/latest/download/install.sh | sudo bash
+```
+
+Depuis le dépôt :
 
 ```bash
 git clone https://github.com/Antoine601/Twoine.git
 cd Twoine
-npm install
-sudo npm run web
+sudo bash install.sh
 ```
 
 Ouvrez ensuite [http://localhost:3847](http://localhost:3847).
